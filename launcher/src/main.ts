@@ -4305,9 +4305,9 @@ async function main(): Promise<void> {
 
   await Promise.all([
     listen<ProcessStatus>('process-status', ({ payload }) => {
-      const wasActive = !!process?.active
+      const samePhase = process?.active && process.kind === payload.kind
       process = payload
-      if (process.active && !wasActive) resetLiveMetrics(process.kind)
+      if (process.active && !samePhase) resetLiveMetrics(process.kind)
       if (!process.active) {
         stopping = false
         telemetry.startedAt = null

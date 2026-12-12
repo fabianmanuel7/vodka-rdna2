@@ -230,6 +230,10 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 .\vodka.exe prepare-shaders 'F:\Games\Xbox Series Title' --pipelines
 ```
 
+To try automatic prewarming, set `$env:VODKA_AUTO_PREWARM='1'` in PowerShell before starting `.\vodka-launcher.exe`. Each Play checks only `shaders.rpf` in the game folder (regular file, 1 byte to 2 GiB). Inspired by [Sousa RC5](https://github.com/SousaTrashBin/larp/releases/tag/v1.3.0-experimental-rc.5), this uses VODKA’s own `--pipelines`, not Sousa's PSO catalog. It can increase startup time. Stop cancels both preparation and launch; an ordinary prewarm failure falls back to normal play. Unset the flag to disable.
+
+The scanner reads the entire archive on each of two passes. Only the container batches are bounded: targets of 64 MiB on 16 GiB RAM or 128 MiB on 32 GiB, smaller under pressure. Automatic pipeline compilation uses up to 4/8 workers respectively, falling to at most 2 below 2 GiB free physical memory or commit.
+
 ## Build from source
 
 Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. The packaging script looks for DXC in `DXC`, the Windows Kits, the Vulkan SDK under `C:\VulkanSDK`, and PATH, in that order. Set `DXC` explicitly if you need a specific compiler version.

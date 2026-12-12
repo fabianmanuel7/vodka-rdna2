@@ -1,3 +1,5 @@
+mod prewarm;
+
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
@@ -622,11 +624,16 @@ impl Runner {
             .create(true)
             .append(true)
             .open(logs.join("launcher.log"))?;
+        let warm = if kind == Kind::Play {
+            prewarm::archive(&config.paths.game_dir, std::env::var("VODKA_AUTO_PREWARM").ok().as_deref())
+        } else {
+            None
+        };
         let mut output = Output {
             app,
             log,
             status: Status {
-                kind,
+                kind: if warm.is_some() { Kind::Shaders } else { kind },
                 active: true,
                 message: String::new(),
                 done: None,
@@ -641,15 +648,15 @@ impl Runner {
         };
         drop(active);
         let runner = self.clone();
-        output.message(format!("Starting {}", kind.label()));
+        output.message(format!("Starting {}", output.status.kind.label()));
         thread::spawn(move || {
             output.note(format!(
                 "{} • {}",
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
-            let result = runner.run(first, &config, &root, &mut output);
-            if kind == Kind::Play && config.launch.auto_minimize {
+            let result = runner.run(first, &config, &root, &mut output, warm);
+            if output.status.kind == Kind::Play && config.launch.auto_minimize {
                 if let Some(window) = output.app.get_webview_window("main") {
                     let _ = window.unminimize();
                     let _ = window.set_focus();
@@ -658,7 +665,7 @@ impl Runner {
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
             let message = if active.cancelled {
-                if kind == Kind::Play {
+                if output.status.kind == Kind::Play {
                     "Game stopped".into()
                 } else {
                     "Operation canceled".into()
@@ -699,15 +706,38 @@ impl Runner {
         config: &Config,
         root: &Path,
         output: &mut Output,
+        warm: Option<PathBuf>,
     ) -> Result<RunReport> {
+        if matches!(output.status.kind, Kind::Play | Kind::Shaders) {
+            warn_foreign_shaders(config, root, output);
+        }
+        if let Some(path) = warm {
+            output.note("Prewarming shaders.rpf before Play");
+            let result = prepare_command(config, root, Kind::Shaders).and_then(|mut cmd| {
+                cmd.arg("prepare-shaders").arg(path).arg("--pipelines");
+                self.execute(cmd, output, false)
+            });
+            let next = {
+                let active = self.active.lock().unwrap();
+                prewarm::next(active.cancelled, active.child.is_some(), result.as_ref().is_ok_and(|r| r.exit.success()))
+            };
+            match next {
+                prewarm::Next::Cancel => anyhow::bail!("Operation canceled"),
+                prewarm::Next::StillActive => anyhow::bail!("Could not verify shader process exit; game not started"),
+                prewarm::Next::PlayAfterFailure => output.note("Prewarm failed; continuing with normal on-demand compilation"),
+                prewarm::Next::Play => {}
+            }
+            // execute() checks cancellation again under the same lock as spawn.
+            output.status.kind = Kind::Play;
+            output.status.done = None;
+            output.status.total = None;
+        }
         let kind = output.status.kind;
         match kind {
             Kind::Play => {
-                warn_foreign_shaders(config, root, output);
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
             }
             Kind::Shaders => {
-                warn_foreign_shaders(config, root, output);
                 first
                     .arg("prepare-shaders")
                     .arg(&config.paths.game_dir)
