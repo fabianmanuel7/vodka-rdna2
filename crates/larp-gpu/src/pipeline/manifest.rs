@@ -52,7 +52,8 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 32] = [
+const RUNTIME_ONLY: [&str; 33] = [
+    "LARP_HITCH_MS",
     "LARP_THIN_PRIORITY",
     "LARP_TEXHEAP_FAST_SEARCH",
     "LARP_HEAP_GROW_ONE",
@@ -631,6 +632,7 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "LARP_HITCH_MS",
             "LARP_TEXHEAP_FAST_SEARCH", "LARP_HEAP_GROW_ONE", "LARP_THIN_PRIORITY", "LARP_MIPS_READ_POOL", "LARP_FRAMETIMES", "LARP_MEM_LOG",
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",

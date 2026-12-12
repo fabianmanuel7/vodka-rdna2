@@ -6021,6 +6021,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    hitch::note(&hitch::GPU_WAIT, us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -10536,7 +10537,9 @@ impl Host {
                 writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
                 group += usize::from(deferred.ends_at_write);
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            hitch::note(&hitch::PREP, prep_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -10665,8 +10668,12 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        let prep_us = (prepared - started).as_micros() as u64;
+        let gpu_us = gpu.as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+        SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
+        hitch::note(&hitch::PREP, prep_us);
+        hitch::note(&hitch::GPU_WAIT, gpu_us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -13965,6 +13972,66 @@ struct Meter {
     plots: Plots,
 }
 
+// Opt-in subset of skuza-oss/vodka 360e65aa (recompdev/tequila b1bafc74, GPL-3.0).
+// These thread and nested wait samples can overlap; they are NOT additive GPU timings.
+pub(crate) mod hitch {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(super) static PREP: AtomicU64 = AtomicU64::new(0);
+    pub(super) static GPU_WAIT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static PSO_WAIT: AtomicU64 = AtomicU64::new(0);
+
+    fn parse_ms(value: Option<&str>) -> u64 {
+        value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000)
+    }
+
+    #[inline]
+    pub(super) fn threshold() -> u64 {
+        static US: OnceLock<u64> = OnceLock::new();
+        *US.get_or_init(|| parse_ms(std::env::var("LARP_HITCH_MS").ok().as_deref()))
+    }
+
+    #[inline]
+    pub(crate) fn note(counter: &AtomicU64, us: u64) {
+        if us != 0 && threshold() != 0 {
+            counter.fetch_add(us, Relaxed);
+        }
+    }
+
+    pub(super) fn frame(interval: Option<u64>, present: Option<u64>) {
+        let threshold = threshold();
+        if threshold == 0 {
+            return;
+        }
+        // Drain even on first, short and loading frames so one slow frame
+        // never inherits counters accumulated over a long run.
+        let [prep, gpu, pso] = [&PREP, &GPU_WAIT, &PSO_WAIT].map(|counter| counter.swap(0, Relaxed));
+        if let Some(dt) = interval.filter(|dt| *dt >= threshold)
+            && !crate::pipeline::holding_input()
+        {
+            tracing::warn!(
+                dt_us = dt,
+                present_us = present,
+                prep_us = prep,
+                gpu_wait_us = gpu,
+                pso_wait_us = pso,
+                making = crate::pipeline::making(),
+                "hitch: frame interval exceeded threshold (overlapping CPU samples)"
+            );
+        }
+    }
+
+    #[test]
+    fn hitch_is_opt_in() {
+        for value in [None, Some(""), Some("0"), Some("-1"), Some("oops")] {
+            assert_eq!(parse_ms(value), 0);
+        }
+        assert_eq!(parse_ms(Some(" 65 ")), 65_000);
+        assert_eq!(parse_ms(Some("18446744073709551615")), u64::MAX);
+    }
+}
+
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
@@ -14016,12 +14083,14 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, present_us: Option<u64>) {
         let now = std::time::Instant::now();
-        if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
-            crate::frametimes::note((now - before).as_micros() as u64);
+        let interval = self.presented.replace(now).map(|before| (now - before).as_micros() as u64);
+        if let Some(dt) = interval {
+            self.intervals.push(dt.min(u64::from(u32::MAX)) as u32);
+            crate::frametimes::note(dt);
         }
+        hitch::frame(interval, present_us);
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
@@ -14494,7 +14563,7 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         if !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now) {
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, None);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -14609,6 +14678,7 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            let present_us;
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
@@ -14619,7 +14689,9 @@ impl Host {
                     crate::antilag::frame_type(false);
                 }
                 let (sync_interval, flags) = present_params();
+                let start = (hitch::threshold() != 0).then(std::time::Instant::now);
                 let result = p.swap_chain.Present(sync_interval, flags);
+                present_us = start.map(|t| t.elapsed().as_micros() as u64);
                 presented(result);
                 if xefg {
                     crate::xefg::after_present(result.0 == 0);
@@ -14628,7 +14700,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, present_us);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
