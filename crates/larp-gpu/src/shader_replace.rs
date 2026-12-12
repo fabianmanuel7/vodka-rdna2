@@ -224,9 +224,13 @@ fn files() -> &'static HashMap<ReplacementKey, File> {
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     static IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
-    *IDENTITY.get_or_init(|| {
+    cached_identity(&IDENTITY, FOLDER.get().and_then(|f| f.as_ref().ok()))
+}
+
+fn cached_identity(cache: &OnceLock<[u8; 32]>, files: Option<&HashMap<ReplacementKey, File>>) -> [u8; 32] {
+    *cache.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
-        let Some(Ok(files)) = FOLDER.get() else {
+        let Some(files) = files else {
             hash.update(b"no shader replacements");
             return *hash.finalize().as_bytes();
         };
@@ -411,6 +415,16 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
         Ok(()) => tracing::info!("solar count: selected embedded shader; awaiting host binding validation"),
         Err(reason) => tracing::info!(reason, "solar count: original replacements retained"),
     }
+    let mode = std::env::var("LARP_SOLAR_CONSUMER").ok();
+    if wants_translated(mode.as_deref()) {
+        match omit_stock_consumer(&mut files) {
+            Ok(()) => {
+                let _ = TRANSLATE_CONSUMER.set(());
+                tracing::info!("solar consumer: 191ecaed66eea3b1.compute selected for translation");
+            }
+            Err(reason) => tracing::info!(reason, "solar consumer: leaving original replacement set unchanged"),
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -529,10 +543,31 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
-/// A file of the folder: its key (hash, stage) and contents, or why it is
-/// refused.
 const COUNT: ReplacementKey = (ReplacementHash(0xeae3498e6553afa8), "compute");
 const WRITER: ReplacementKey = (ReplacementHash(0xb8f3f7979d6bbc50), "compute");
+
+const CONSUMER: ReplacementKey = (ReplacementHash(0x191ecaed66eea3b1), "compute");
+static TRANSLATE_CONSUMER: OnceLock<()> = OnceLock::new();
+
+fn wants_translated(mode: Option<&str>) -> bool {
+    mode.is_some_and(|value| value.trim() == "translated")
+}
+
+// Remove just this in-memory replacement before manifest identity is read.
+// Preserve any custom version or declaration, including an empty sidecar.
+fn omit_stock_consumer(files: &mut HashMap<ReplacementKey, File>) -> Result<(), &'static str> {
+    let consumer = files.get(&CONSUMER).ok_or("missing or rejected consumer")?;
+    if consumer.solar != SolarSource::Stock {
+        return Err("not the known stock consumer");
+    }
+    if consumer.interface.is_some() || !consumer.views.is_empty() || consumer.heap
+        || ["views", "interface"].iter().any(|ext| !matches!(consumer.path.with_extension(ext).try_exists(), Ok(false)))
+    {
+        return Err("custom or unreadable sidecar");
+    }
+    files.remove(&CONSUMER);
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SolarSource {
@@ -542,13 +577,15 @@ enum SolarSource {
 }
 
 // Check original pack bytes before the container digest can be repaired.
-// Only the two known programs pay for SHA-256; no external sidecar is trusted.
+// Only the three known programs pay for SHA-256; no external sidecar is trusted.
 fn stock_solar(key: ReplacementKey, bytes: &[u8]) -> bool {
     use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
     let expected = if key == COUNT {
         "28e2d8de7f754012c678d2fb01d4f98197f3b2a2f2e17742bb7fdf10d6e709ca"
     } else if key == WRITER {
         "bb6a0c16ec509927230f369ec1357d452dab06bb41c6f2221254439ea72e460e"
+    } else if key == CONSUMER {
+        "5929cabe0adde76808773ae1e41e738d75b1cfb5bbf00722bdc54437e5e64ec7"
     } else {
         return false;
     };
@@ -596,6 +633,7 @@ fn select_solar(
     Ok(())
 }
 
+/// A file of the folder: its key (hash, stage) and contents, or why it is refused.
 fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
@@ -791,6 +829,10 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if stage == CONSUMER.1 && hash == "191ecaed66eea3b1" && TRANSLATE_CONSUMER.get().is_some() {
+        tracing::info!(hash, stage, bytes = host.dxil.len(), "solar consumer: using translated DXIL");
+        return None;
+    }
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -1035,10 +1077,8 @@ pub(crate) fn report() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn solar_fallback_is_atomic() {
-        let mut files = HashMap::new();
-        let stock = || File {
+    fn stock() -> File {
+        File {
             solar: SolarSource::Stock,
             path: PathBuf::new(),
             bytes: vec![11, 22],
@@ -1047,7 +1087,43 @@ mod tests {
             views: Vec::new(),
             heap: false,
             interface: None,
-        };
+        }
+    }
+
+    #[test]
+    fn solar_consumer_is_explicit_and_isolated() {
+        for mode in [None, Some(""), Some("0"), Some("1"), Some("stock"), Some("translate")] {
+            assert!(!wants_translated(mode));
+        }
+        assert!(wants_translated(Some("translated")));
+        let pixel = (CONSUMER.0, "pixel");
+        let mut files = HashMap::from([(COUNT, stock()), (WRITER, stock()), (pixel, stock())]);
+        files.get_mut(&COUNT).unwrap().solar = SolarSource::Embedded;
+        assert!(omit_stock_consumer(&mut files).is_err());
+        let mut custom = stock();
+        custom.solar = SolarSource::Other;
+        files.insert(CONSUMER, custom);
+        assert!(omit_stock_consumer(&mut files).is_err());
+        files.insert(CONSUMER, File { interface: Some(Interface::default()), ..stock() });
+        assert!(omit_stock_consumer(&mut files).is_err());
+        files.insert(CONSUMER, File { heap: true, ..stock() });
+        assert!(omit_stock_consumer(&mut files).is_err());
+        let mut original = stock();
+        original.path = PathBuf::from("nonexistent-solar-fixture/191ecaed66eea3b1.compute.dxil");
+        files.insert(CONSUMER, original);
+        let before = cached_identity(&OnceLock::new(), Some(&files));
+        omit_stock_consumer(&mut files).unwrap();
+        assert_ne!(before, cached_identity(&OnceLock::new(), Some(&files)));
+        assert_eq!(files.len(), 3);
+        assert!(!files.contains_key(&CONSUMER));
+        assert_eq!(files[&COUNT].solar, SolarSource::Embedded);
+        assert_eq!(files[&WRITER].solar, SolarSource::Stock);
+        assert_eq!(files[&pixel].solar, SolarSource::Stock);
+    }
+
+    #[test]
+    fn solar_fallback_is_atomic() {
+        let mut files = HashMap::new();
         files.insert(COUNT, stock());
         assert_eq!(select_solar(&mut files, None, None, &[0]), Err("writer absent or not stock"));
         files.insert(WRITER, stock());

@@ -3115,6 +3115,8 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
+    // After raw-window conversion and validation, not the requested format.
+    super::stage::record_solar_uav(at.ptr, desc.Format.0);
     crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
     #[cfg(feature = "diagnostics")]
     made_how(

@@ -181,6 +181,9 @@ struct Heap {
     /// memory ([`FrameSet`]) that has it while the view there stands; 0:
     /// none (a slot of a kept view, a free one, or a view a change met).
     owner: Box<[AtomicU64]>,
+    // Opt-in: final DXGI format + 1 for staged buffer UAVs only. Zero is
+    // unobserved, including null, recycled and non-UAV slots.
+    solar_formats: Option<Box<[std::sync::atomic::AtomicU16]>>,
     /// Of each staging slot, the view of per-frame memory a set made there
     /// ([`FrameSet::add`], stored before the owner): what a record that
     /// carries the slot is found by while its owner is the record's set.
@@ -219,6 +222,8 @@ pub(crate) fn use_region(
         base,
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+        solar_formats: crate::draw::solar_probe::enabled()
+            .then(|| (0..slots).map(|_| std::sync::atomic::AtomicU16::new(0)).collect()),
         framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
     });
     if made.is_err() {
@@ -241,6 +246,36 @@ fn heap() -> Option<&'static Heap> {
 pub(crate) fn numbered(index: u32) -> Option<usize> {
     let heap = heap()?;
     index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
+}
+
+// CPU handle used strictly for index conversion; neither handles nor
+// descriptor contents are logged. Ignore addresses outside this region.
+fn probe_index(at: usize, start: usize, step: usize, slots: usize) -> Option<usize> {
+    let bytes = at.checked_sub(start)?;
+    let index = bytes.checked_div(step)?;
+    (index < slots && bytes % step == 0).then_some(index)
+}
+
+pub(super) fn record_solar_uav(at: usize, format: i32) {
+    let Some(heap) = heap() else { return };
+    let Some(formats) = &heap.solar_formats else { return };
+    let Some(slot) = probe_index(at, heap.cpu, heap.step, formats.len()) else { return };
+    let value = u16::try_from(format).ok().and_then(|v| v.checked_add(1)).unwrap_or(0);
+    formats[slot].store(value, Release);
+}
+
+pub(crate) fn solar_uav(index: u32) -> Option<u16> {
+    heap()?.solar_formats.as_ref()?.get(numbered(index)?)?.load(Acquire).checked_sub(1)
+}
+
+#[test]
+fn probe_only_accepts_aligned_staging_slots() {
+    assert_eq!(probe_index(1024, 1024, 32, 2), Some(0));
+    assert_eq!(probe_index(1056, 1024, 32, 2), Some(1));
+    for at in [0, 1023, 1025, 1088, usize::MAX] {
+        assert_eq!(probe_index(at, 1024, 32, 2), None);
+    }
+    assert_eq!(probe_index(1024, 1024, 0, 2), None);
 }
 
 /// Where staging slot `slot` is.
@@ -2194,6 +2229,14 @@ impl Mine {
 
     /// A staging slot: one of the thread's, or of a block newly taken.
     fn slot(&mut self, heap: &Heap) -> Option<u32> {
+        let slot = self.allocate_slot(heap)?;
+        if let Some(formats) = &heap.solar_formats {
+            formats[slot as usize].store(0, Release);
+        }
+        Some(slot)
+    }
+
+    fn allocate_slot(&mut self, heap: &Heap) -> Option<u32> {
         if let Some(slot) = self.slots.pop() {
             return Some(slot);
         }

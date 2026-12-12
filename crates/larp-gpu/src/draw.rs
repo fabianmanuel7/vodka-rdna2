@@ -38,6 +38,142 @@ enum Root {
     View(u64, u64),
 }
 
+// Correlate a recorded compute command with its staged buffer UAV. No GPU
+// readback; recording a dispatch does not establish that the GPU retired it.
+pub(crate) mod solar_probe {
+    use super::{Root, View};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    #[inline]
+    pub(crate) fn enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("VODKA_RENDER_PROBE").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    fn route(hash: &str, replaced: bool) -> Option<u8> {
+        let index = match hash {
+            "eae3498e6553afa8" => 0,
+            "b8f3f7979d6bbc50" => 1,
+            "191ecaed66eea3b1" => 2,
+            _ => return None,
+        };
+        Some(1 << (index + if replaced { 3 } else { 0 }))
+    }
+
+    fn buffer_uav(view: &View) -> Option<(u32, u32, bool)> {
+        let words: &[u32] = match view {
+            View::Unordered(_, _, Some(desc)) => desc,
+            View::Placed(true, resource, desc) if resource[0] == 1 => desc,
+            _ => return None,
+        };
+        // D3D12_UNORDERED_ACCESS_VIEW_DESC::Buffer in descriptor::host's layout.
+        (words[1] == 1).then_some((words[0], words[5], words[8] & 1 != 0))
+    }
+
+    fn staged_format(state: &super::State) -> Option<u16> {
+        const WORD: usize = 0x780 / 32;
+        let scratch = &state.scratch.tables;
+        let placed = scratch.starts.iter().find(|p| p.slot == 0 && p.len > WORD)?;
+        let index = match placed.source {
+            super::Source::Own(start) => *scratch.words.get(start.checked_add(WORD)?)?,
+            super::Source::Table(at) => {
+                let built = state.built_ref(true, at);
+                // A cached private list can shadow the ordinary table.
+                // Do not guess its slot from a different scratch location.
+                if (built.chunk, built.offset) != (placed.chunk, placed.offset) {
+                    return None;
+                }
+                *built.words.get(WORD)?
+            }
+        };
+        crate::descriptor::stage::solar_uav(index)
+    }
+
+    // Retry a missing view for at most 64 submitted commands per route.
+    fn allow_sample(attempts: &AtomicU8) -> bool {
+        attempts.fetch_update(Relaxed, Relaxed, |n| (n < 64).then(|| n + 1)).is_ok()
+    }
+
+    pub(super) fn dispatch(state: &super::State, p: &super::HostPipeline, indirect: bool) {
+        static ATTEMPTS: [AtomicU8; 6] = [const { AtomicU8::new(0) }; 6];
+        static SEEN: AtomicU8 = AtomicU8::new(0);
+        static UNRESOLVED: AtomicU8 = AtomicU8::new(0);
+        let [stage] = p.stages.as_slice() else { return };
+        let hash = stage.shader.hash.as_str();
+        let replaced = stage.translated().replaced;
+        let Some(bit) = route(hash, replaced) else { return };
+        if SEEN.load(Relaxed) & bit != 0 || !stage.plan.lists
+            || !allow_sample(&ATTEMPTS[bit.trailing_zeros() as usize])
+        {
+            return;
+        }
+        let Some(&Root::Table(table)) = state.roots_ref(true).first() else { return };
+        let Some(heap) = state.heap_of(table).filter(|heap| !heap.samplers()) else { return };
+        let Some(handle) = table.checked_add(0x780) else { return };
+        if heap.index(table).and_then(|i| heap.handle(i)) != Some(table)
+            || heap.index(handle).and_then(|i| heap.handle(i)) != Some(handle)
+        {
+            return;
+        }
+        let Some((title_format, stride, raw)) = crate::descriptor::view(handle).as_ref().and_then(buffer_uav) else {
+            return;
+        };
+        let effective = heap.host()
+            .filter(|host| crate::descriptor::stage::region_in(&host.heap))
+            .and_then(|_| staged_format(state));
+        // At most one inconclusive and one resolved event per shader/route.
+        // An inconclusive sample must not suppress a later resolved one.
+        let seen = if effective.is_some() { &SEEN } else { &UNRESOLVED };
+        if seen.fetch_or(bit, Relaxed) & bit == 0 {
+            tracing::info!(
+                hash, replaced, indirect, title_format, stride, raw, staged_dxgi = ?effective,
+                frame = crate::frame::current(),
+                "solar probe: recorded compute command (table 0 + 0x780)"
+            );
+        }
+    }
+
+    #[test]
+    fn retries_are_bounded_even_across_threads() {
+        let attempts = AtomicU8::new(0);
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..8).map(|_| s.spawn(|| (0..100).filter(|_| allow_sample(&attempts)).count())).collect();
+            assert_eq!(jobs.into_iter().map(|job| job.join().unwrap()).sum::<usize>(), 64);
+        });
+        assert!(!allow_sample(&attempts));
+    }
+
+    #[test]
+    fn solar_routes_and_buffer_views_only() {
+        let mut seen = 0;
+        for hash in ["eae3498e6553afa8", "b8f3f7979d6bbc50", "191ecaed66eea3b1"] {
+            for replaced in [false, true] {
+                let bit = route(hash, replaced).unwrap();
+                assert_eq!(seen & bit, 0);
+                seen |= bit;
+            }
+        }
+        assert_eq!(seen, 63);
+        assert_eq!(route("other", false), None);
+        let mut desc = [0; 10];
+        desc[0] = 2;
+        desc[1] = 1;
+        assert_eq!(buffer_uav(&View::Unordered(0, 0, Some(desc))), Some((2, 0, false)));
+        desc[1] = 4;
+        assert_eq!(buffer_uav(&View::Unordered(0, 0, Some(desc))), None);
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        let mut placed = [0; 16];
+        placed[1] = 1;
+        placed[5] = 16;
+        assert_eq!(buffer_uav(&View::Placed(false, resource, placed)), None);
+        assert_eq!(buffer_uav(&View::Placed(true, resource, placed)), Some((0, 16, false)));
+        resource[0] = 3;
+        assert_eq!(buffer_uav(&View::Placed(true, resource, placed)), None);
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
@@ -4875,6 +5011,9 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        if solar_probe::enabled() {
+            solar_probe::dispatch(self, p, false);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7904,6 +8043,9 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        if exec_kind == DISPATCH && solar_probe::enabled() {
+            solar_probe::dispatch(self, p, true);
+        }
         if kind == DISPATCH {
             inc_dispatched();
         } else {

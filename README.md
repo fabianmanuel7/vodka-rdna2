@@ -230,7 +230,9 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 .\vodka.exe prepare-shaders 'F:\Games\Xbox Series Title' --pipelines
 ```
 
-To check the RX 6600 solar-shadow candidate, install the stock VODKA shader pack in Runtimes and start normally. In Console → Open Logs Folder, look for `solar count: applied embedded shader` (not just `selected`). With the same location, camera and graphics settings, close the game and launcher and run `$env:LARP_SOLAR_COUNT='0'; .\vodka-launcher.exe` in PowerShell to compare the original. Close both and launch normally to return to the candidate. Do not clear the cache or change saves; the shader bytecode has its own cache identity. Nonmatching shader packs retain the original.
+**Desktop RX 6600 recovery:** the launcher keeps the installed solar counter by default when DXGI identifies the default GPU as an AMD Radeon RX 6600. This applies to Play, automatic prewarm and Prepare Shaders, not direct CLI use. Other models and unidentified adapters keep their previous behavior. This is a compatibility precaution, not a confirmed fix for startup failures or flicker.
+
+To compare the experimental counter, close the launcher and run `$env:LARP_SOLAR_COUNT='1'; .\vodka-launcher.exe` from PowerShell with the verified stock shader pair. Check for `solar count: applied embedded shader` (not just `selected`). Close both and repeat with `'0'` for the installed counter. Keep prewarm, camera and settings identical. Remove the override with `Remove-Item Env:LARP_SOLAR_COUNT`. No cache, shader folder or save cleanup is needed.
 
 To try automatic prewarming, set `$env:VODKA_AUTO_PREWARM='1'` in PowerShell before starting `.\vodka-launcher.exe`. Each Play checks only `shaders.rpf` in the game folder (regular file, 1 byte to 2 GiB). Inspired by [Sousa RC5](https://github.com/SousaTrashBin/larp/releases/tag/v1.3.0-experimental-rc.5), this uses VODKA’s own `--pipelines`, not Sousa's PSO catalog. It can increase startup time. Stop cancels both preparation and launch; an ordinary prewarm failure falls back to normal play. Unset the flag to disable.
 

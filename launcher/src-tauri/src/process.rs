@@ -1,4 +1,5 @@
 mod prewarm;
+mod solar;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -334,6 +335,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+    // Both Play and shader preparation must select the same shader bytes.
+    solar::apply(&mut child);
     if kind == Kind::Shaders {
         child.env("LARP_DATA_DIR", config::data_dir(&paths.data_dir)?);
         return Ok(child);
@@ -1271,6 +1274,7 @@ mod tests {
     fn unmanaged_larp_overrides_pass_through() {
         for key in [
             "LARP_PIPELINE_WORKERS",
+            "LARP_SOLAR_COUNT",
             "LARP_SL_BUFFERS",
             "LARP_RT_FAST_TRACE",
             "LARP_SLFG_NO_CAMERA",

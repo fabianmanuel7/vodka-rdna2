@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0-rx6600.3 — RX 6600 recovery candidate
+
+- Use the installed solar tile counter by default when the launcher's default DXGI adapter is a desktop RX 6600. An explicit `LARP_SOLAR_COUNT=0` or `1` still wins.
+- Read committed ray-query triangle data only on a hit (VGLALALA/vodka-rdna 18c57226). Existing shader files are not deleted; used translations may be rebuilt under a new key.
+- Add opt-in, bounded solar UAV format diagnostics (`VODKA_RENDER_PROBE=1`); do not change the lighting or frame generation settings.
+- Recovery, flicker, and performance still need verification on a physical RX 6600.
+
 ## 1.1.0-rx6600.2 — RX 6600 follow-up
 
 - Native XeSS-FG checks GPU capabilities before startup, cleans up failed initialization, and counts only SDK-confirmed generated frames.

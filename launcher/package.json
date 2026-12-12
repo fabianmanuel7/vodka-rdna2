@@ -1,6 +1,6 @@
 {
   "name": "larp-launcher",
-  "version": "1.1.0-rx6600.2",
+  "version": "1.1.0-rx6600.3",
   "private": true,
   "type": "module",
   "scripts": {
