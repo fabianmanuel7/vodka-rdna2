@@ -22,6 +22,15 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <atomic>
+
+namespace D3D12MA {
+extern std::atomic<bool> g_LarpTlsfNarrowSearch;
+}
+
+extern "C" void larp_d3d12ma_narrow_search(int enabled) {
+    D3D12MA::g_LarpTlsfNarrowSearch.store(enabled != 0, std::memory_order_relaxed);
+}
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
