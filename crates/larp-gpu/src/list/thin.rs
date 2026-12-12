@@ -696,12 +696,44 @@ fn threads() -> usize {
     (cpus / 2).clamp(2, 8)
 }
 
+// Adapted from skuza-oss/vodka 360e65a (Tequila scheduling). Boosting six
+// translators can contend with the game on a 6-core Ryzen, so opt in for A/B runs.
+fn boost_thin_priority(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        let word = raw.trim();
+        word == "1" || word.eq_ignore_ascii_case("on") || word.eq_ignore_ascii_case("above_normal")
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn translator_priority_is_opt_in() {
+    assert!(!boost_thin_priority(None));
+    for word in ["", "0", " off ", "Normal", "unknown"] {
+        assert!(!boost_thin_priority(Some(word)));
+    }
+    for word in ["1", "ON", " above_normal "] {
+        assert!(boost_thin_priority(Some(word)));
+    }
+}
+
 fn start() {
     let n = threads();
+    let boost = boost_thin_priority(std::env::var("LARP_THIN_PRIORITY").ok().as_deref());
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            if boost {
+                crate::pipeline::disable_worker_power_throttling();
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                // SAFETY: changes only this translator thread, not process priority or affinity.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+            }
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -719,7 +751,7 @@ fn start() {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
         }
     }
-    tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)");
+    tracing::info!(threads = n, boost, "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)");
 }
 
 /// The front of a title list whose calls are written down.

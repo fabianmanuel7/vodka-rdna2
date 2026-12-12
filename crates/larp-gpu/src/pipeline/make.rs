@@ -2002,7 +2002,7 @@ pub(super) fn bulk_building() -> bool {
 
 /// Opts a pipeline compile worker out of Windows 11 EcoQoS thread power
 /// throttling so unfocused/Alt-Tabbed pipeline builds keep full CPU clocks.
-fn disable_worker_power_throttling() {
+pub(crate) fn disable_worker_power_throttling() {
     // SAFETY: plain call on our own thread; `state` outlives the call.
     unsafe {
         use windows::Win32::System::Threading::{
