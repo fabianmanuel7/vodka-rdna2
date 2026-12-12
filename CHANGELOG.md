@@ -5,6 +5,10 @@
 - Optional Series S 1080p FSR Quality preset and memory-aware pipeline limits.
 - Separate launcher data, bindings and cache by default. No upstream update checks or installation. Use PC Setup → Import Saves for an optional copy.
 
+- VODKA 0.6.0 backports: reduce starvation during CPU waits; use RAM-aware history-based graphics, shadow and blocking compute pipeline preloading; use mimalloc commit-on-demand. Translator priority boost is opt-in (`LARP_THIN_PRIORITY=1`).
+- VODKA 0.6.1 backports: avoid redundant heap growth, retry transient out-of-memory failures, reuse the real D3D12MA texture size, and narrow allocator search without changing placement policy. Ignore only the retired volumetric replacement from older shader folders.
+- Fix Windows packaging after the runtime step so Cargo does not receive empty numeric profile overrides when building the launcher.
+
 ## 1.1.0 — AMD Anti-Lag 2
 
 - **AMD Anti-Lag 2** (`anti_lag` in F10 and settings.ini, `LARP_ANTI_LAG`, launcher option; on by default on Radeon, Adrenalin 24 or newer): the driver delays each game tick so input is read as late as the card allows. A port of AMD's Anti-Lag 2 SDK (MIT); frame generation presents are marked; paused while XeSS frame generation uses Intel XeLL.
