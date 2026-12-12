@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0-rx6600.2 — RX 6600 follow-up
+
+- Native XeSS-FG checks GPU capabilities before startup, cleans up failed initialization, and counts only SDK-confirmed generated frames.
+
 ## 1.1.0-rx6600.1 — Experimental desktop RX 6600 build
 
 - Optional Series S 1080p FSR Quality preset and memory-aware pipeline limits.
