@@ -37,6 +37,14 @@
    - Then the game window opens and compiles shaders and pipelines at the start screen. That took about 10 minutes on a Ryzen 7 9800X3D; expect up to 25. Press A (or Enter) at the start screen; the game goes on when the compiling is done.
    - If the game closes during this first start, run `play.ps1` again. What was compiled is kept, and later starts take under a minute.
 
+### Comparing native XeSS-FG and FSR-FG on an RX 6600
+
+1. In the launcher, keep **FSR Quality**, resolution, frame cap and scene fixed. After shader warm-up, record a repeatable 60-second run with **Frame generation → 2× → FSR**. Use F9 for the base frame rate, 1% lows and estimated output rate in parentheses.
+2. Exit fully. Change **only the generator** to **XeSS** at **2×**. Use **Install XeSS** if prompted, then start again and repeat the same sequence. The RX preset itself leaves generation off. Never stack two generators or add a driver frame generator for this comparison.
+3. Check the log for `XeSS frame generation: generating` and the five-second SDK summaries. A created swap chain alone does **not** prove interpolation. F9 now adds only confirmed extra XeSS pictures; the output rate is not a monitor measurement. Compare input feel, HUD artifacts and 1% lows too. If unsupported, check F10 and the log, then restart with **FSR** or **Off**.
+
+[Intel's SDK 3.0.2 guide](https://github.com/intel/xess/blob/v3.0.2/doc/xess_fg_developer_guide_english.md) specifies D3D12, Shader Model 6.4 on non-Intel GPUs and at most one generated frame per rendered frame. A real RX 6600 run is still required.
+
 **Options** of `play.ps1`:
 
 | Option | Meaning |
