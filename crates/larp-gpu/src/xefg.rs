@@ -13,6 +13,8 @@
 //! Ported from MrEikka/jaxe (GPL-3.0, as larp), `crates/jaxe-gpu/src/xefg.rs`. While its swap chain presents,
 //! FSR/DLSS frame generation ([`crate::dlssfg`]) and AMD's swap chain ([`crate::fsrfg`]) stay off: one generator.
 
+mod policy;
+
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
@@ -126,7 +128,8 @@ struct Api {
     init_from_desc: unsafe extern "C" fn(Handle, HWND, *const DXGI_SWAP_CHAIN_DESC1, *const c_void, *mut c_void, *mut c_void, *const InitParams) -> i32,
     swap_chain_ptr: unsafe extern "C" fn(Handle, *const GUID, *mut *mut c_void) -> i32,
     properties: unsafe extern "C" fn(Handle, *mut Properties) -> i32,
-    set_interpolated: unsafe extern "C" fn(Handle, u32) -> i32,
+    destroy: unsafe extern "C" fn(Handle) -> i32,
+    xell_destroy: unsafe extern "C" fn(Handle) -> i32,
     set_enabled: unsafe extern "C" fn(Handle, u32) -> i32,
     tag_resource: unsafe extern "C" fn(Handle, *mut c_void, u32, *const ResourceData) -> i32,
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
@@ -166,6 +169,20 @@ pub(crate) fn on() -> bool {
 /// presenting thread holds it through XeLL's wait ([`sleep`]), and other threads ask this each frame.
 pub(crate) fn presents() -> bool {
     PRESENTS.load(Acquire)
+}
+
+/// An unsuccessful attempt is final for this run. Only a confirmed cleanup
+/// permits restarting the plain presenter; never reuse a possibly owned HWND.
+static FAILED: OnceLock<policy::Failure> = OnceLock::new();
+
+pub(crate) fn startup_failure() -> Option<&'static str> {
+    FAILED.get().map(|failure| failure.step)
+}
+
+/// Reserve pacing before the initial attempt too, so two limiters cannot start
+/// together. Return control to the driver on a clean fallback.
+pub(crate) fn reserves_latency() -> bool {
+    on() && FAILED.get().is_none_or(|failure| failure.blocked)
 }
 
 static PRESENTS: AtomicBool = AtomicBool::new(false);
@@ -246,7 +263,8 @@ fn load() -> Result<Api, String> {
         init_from_desc: f!(fg, c"xefgSwapChainD3D12InitFromSwapChainDesc"),
         swap_chain_ptr: f!(fg, c"xefgSwapChainD3D12GetSwapChainPtr"),
         properties: f!(fg, c"xefgSwapChainGetProperties"),
-        set_interpolated: f!(fg, c"xefgSwapChainSetNumInterpolatedFrames"),
+        destroy: f!(fg, c"xefgSwapChainDestroy"),
+        xell_destroy: f!(xell, c"xellDestroyContext"),
         set_enabled: f!(fg, c"xefgSwapChainSetEnabled"),
         tag_resource: f!(fg, c"xefgSwapChainD3D12TagFrameResource"),
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
@@ -372,104 +390,125 @@ fn held() -> std::sync::MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Intel's proxy swap chain for `hwnd` in place of a plain one, when XeSS FG is asked for; `None` (asked for or
-/// not) leaves the plain one to the caller. Depth inverted, motion vectors at render size without jitter: the
-/// title's; a frame of another kind is presented without generation.
+/// A fresh presenter runs this once under the host presenter lock. An error
+/// means the HWND may still belong to Intel: do not create a second chain.
 pub(crate) fn swap_chain(
     factory: &IDXGIFactory2,
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
-) -> Option<IDXGISwapChain3> {
+) -> windows::core::Result<Option<IDXGISwapChain3>> {
     if !on() {
-        return None;
+        return Ok(None);
     }
-    let api = api()?;
-    let mut xell = null_mut();
-    // SAFETY: the host device and room for the handle.
-    if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
-        tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
-        return None;
-    }
-    // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0): Intel's swap chain generates
-    // nothing while it is off ("Frame generation will be disabled if XeLL is not initialized and enabled",
-    // xess_fg_developer_guide); each frame id is first given to `xellSleep` ([`sleep`]).
-    unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
-    let mut fg = null_mut();
-    // SAFETY: as above.
-    if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
-        tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
-        return None;
-    }
-    let flags = INIT_INVERTED_DEPTH;
-    let params = InitParams {
-        application_swap_chain: null_mut(),
-        init_flags: flags,
-        // The most the card offers (a fixed number past it is refused: "invalid argument" off Intel cards, which
-        // offer one); the multiplier asked is set below within it.
-        max_interpolated_frames: u32::MAX,
-        creation_node_mask: 0,
-        visible_node_mask: 0,
-        temp_buffer_heap: null_mut(),
-        buffer_heap_offset: 0,
-        temp_texture_heap: null_mut(),
-        texture_heap_offset: 0,
-        pipeline_library: null_mut(),
-        ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
-    };
-    let mut chain = null_mut();
-    // SAFETY: live handles; the description, factory and queue outlive the call.
-    let code = unsafe {
-        (api.set_logging)(fg, LOG_WARNING, log, null_mut());
-        (api.set_latency)(fg, xell);
-        let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
-        if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
-    };
-    if code != SUCCESS || chain.is_null() {
-        tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
-        return None;
-    }
-    let mut props = Properties::default();
-    // SAFETY: a made context and room for the answer.
-    unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
-    let most = props.max_supported_interpolations.saturating_add(1);
-    let actual = interpolated.saturating_add(1);
-    if asked() > most {
-        CAPPED_TO.store(actual, Relaxed);
-        tracing::warn!(
-            asked = asked(),
-            most,
-            "XeSS frame generation: requested {}x, but Intel libxess_fg caps non-Intel GPUs at {}x (3x/4x require Intel Arc); running at {}x",
-            asked(),
-            most,
-            actual,
-        );
-    } else {
-        CAPPED_TO.store(0, Relaxed);
-    }
-    // SAFETY: as above.
-    unsafe { (api.set_interpolated)(fg, interpolated) };
-    // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
-    let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
-        Ok(sc) => sc,
-        Err(e) => {
-            tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
-            return None;
+    let fallback = |why: &policy::Failure| {
+        if why.blocked {
+            Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "Intel presenter cleanup failed"))
+        } else {
+            Ok(None)
         }
     };
+    if let Some(why) = FAILED.get() {
+        return fallback(why);
+    }
+    let Some(api) = api() else {
+        return fallback(FAILED.get_or_init(|| policy::Failure::new("Intel runtime loading", None)));
+    };
+    let mut xell = null_mut();
+    let mut fg = null_mut();
+    let flags = INIT_INVERTED_DEPTH;
+    let attempt = (|| {
+        // SAFETY: live device; writable handle slots. Retain only successfully created contexts.
+        let code = unsafe { (api.xell_create)(device.as_raw(), &mut xell) };
+        if code != SUCCESS || xell.is_null() {
+            xell = null_mut();
+            return Err(policy::Failure::new("xellD3D12CreateContext", Some(code)));
+        }
+        // SAFETY: live device and writable handle slot.
+        let code = unsafe { (api.create)(device.as_raw(), &mut fg) };
+        if code < SUCCESS || fg.is_null() {
+            fg = null_mut();
+            return Err(policy::Failure::new("xefgSwapChainD3D12CreateContext", Some(code)));
+        }
+        let mut props = Properties::default();
+        // SDK 3.0.2 allows querying maxSupportedInterpolations *before* touching
+        // the HWND. Zero is not permission to force a single interpolation.
+        // SAFETY: fresh, serialized context and a writable properties structure.
+        let result = unsafe { (api.properties)(fg, &mut props) };
+        let interpolated = policy::negotiate(asked(), result, props.max_supported_interpolations)?;
+        // SAFETY: valid contexts, callback and XeLL low-latency bitfield.
+        unsafe {
+            let code = (api.set_logging)(fg, LOG_WARNING, log, null_mut());
+            if code < SUCCESS {
+                tracing::warn!(code, "XeSS frame generation: optional logging callback unavailable");
+            }
+            policy::check("xefgSwapChainSetLatencyReduction", (api.set_latency)(fg, xell))?;
+            let code = (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 });
+            if code != SUCCESS {
+                return Err(policy::Failure::new("xellSetSleepMode", Some(code)));
+            }
+        }
+        let params = InitParams {
+            application_swap_chain: null_mut(),
+            init_flags: flags,
+            // XeSS defaults to the configured maximum. The choice is startup-only:
+            // avoid a redundant model switch via SetNumInterpolatedFrames.
+            max_interpolated_frames: interpolated,
+            creation_node_mask: 0,
+            visible_node_mask: 0,
+            temp_buffer_heap: null_mut(),
+            buffer_heap_offset: 0,
+            temp_texture_heap: null_mut(),
+            texture_heap_offset: 0,
+            pipeline_library: null_mut(),
+            ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
+        };
+        // SAFETY: live arguments and serialized initialization; no submitted GPU work.
+        let code = unsafe { (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params) };
+        policy::check("xefgSwapChainD3D12InitFromSwapChainDesc", code)?;
+        let mut chain = null_mut();
+        // SAFETY: the SDK returns a COM reference of the exact requested type.
+        let code = unsafe { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) };
+        if code < SUCCESS || chain.is_null() {
+            return Err(policy::Failure::new("xefgSwapChainD3D12GetSwapChainPtr", Some(code)));
+        }
+        // SAFETY: one owned COM reference. Dropped before rollback even if the cast fails.
+        let proxy = unsafe { IDXGISwapChain4::from_raw(chain) };
+        let sc = proxy.cast::<IDXGISwapChain3>()
+            .map_err(|err| policy::Failure::new("IDXGISwapChain3", Some(err.code().0)))?;
+        Ok((sc, interpolated, props.max_supported_interpolations))
+    })();
+    let (swap_chain, interpolated, supported) = match attempt {
+        Ok(success) => success,
+        Err(mut why) => {
+            // The attempt never tagged or presented a frame. Its COM references
+            // have dropped; XeSS-FG must be destroyed before its XeLL dependency.
+            // SAFETY: only successfully created handles are non-null, used once.
+            let cleanup = unsafe {
+                policy::rollback(
+                    || if fg.is_null() { SUCCESS } else { (api.destroy)(fg) },
+                    || if xell.is_null() { SUCCESS } else { (api.xell_destroy)(xell) },
+                )
+            };
+            why.blocked = cleanup.is_err();
+            tracing::warn!(step = why.step, code = ?why.code, ?cleanup, "XeSS frame generation: startup failed");
+            return fallback(FAILED.get_or_init(|| why));
+        }
+    };
+    let actual = interpolated + 1;
+    CAPPED_TO.store(if actual < asked() { actual } else { 0 }, Relaxed);
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
-        most = props.max_supported_interpolations.saturating_add(1),
-        multiplier = interpolated.saturating_add(1),
+        most = supported.saturating_add(1),
+        multiplier = actual,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running { fg, xell, id: 1, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
-    Some(swap_chain)
+    Ok(Some(swap_chain))
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {

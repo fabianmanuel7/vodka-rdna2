@@ -14705,8 +14705,11 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            // Allocate the last fallible host resource before committing an Intel proxy.
+            let copy = self.new_list()?;
+            copy.close();
             let swap_chain = if let Some(intel) =
-                crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+                crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)?
             {
                 intel
             } else {
@@ -14749,8 +14752,6 @@ impl Host {
             } else {
                 tracing::info!("display mode: windowed");
             }
-            let copy = self.new_list()?;
-            copy.close();
             tracing::info!(
                 width,
                 height,

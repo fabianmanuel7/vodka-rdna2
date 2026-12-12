@@ -151,7 +151,7 @@ pub fn set(mode: Mode) {
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
+    if crate::xefg::reserves_latency() && !reflex_with_xefg() {
         return if wanted != Mode::Off as u8 {
             "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
         } else {
@@ -193,7 +193,7 @@ enum Backend {
 ///   `Off` to `On` because DLSS-G requires Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
+    if crate::xefg::reserves_latency() && !reflex_with_xefg() {
         if wanted != Mode::Off as u8 {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {

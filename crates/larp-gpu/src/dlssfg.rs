@@ -301,6 +301,9 @@ pub fn status() -> String {
         return String::new();
     }
     if ASKED_GENERATOR.load(Relaxed) == 3 {
+        if let Some(step) = crate::xefg::startup_failure() {
+            return format!("Intel XeSS frame generation did not start: {step}. See log; restart to retry.");
+        }
         return "Intel XeSS frame generation is not running (taken at startup: needs libxess_fg.dll and libxell.dll in xess\\ and frame generation on when the game starts).".to_owned();
     }
     let (generator, most) = match offered() {

@@ -110,7 +110,7 @@ pub fn status() -> String {
     if !larp_shader::emit::host_is_amd() {
         return "AMD Radeon cards only.".to_owned();
     }
-    if crate::xefg::on() {
+    if crate::xefg::reserves_latency() {
         return "Paused while XeSS frame generation uses Intel XeLL.".to_owned();
     }
     if GIVEN.load(Relaxed) != wanted {
@@ -182,7 +182,7 @@ fn api() -> Option<&'static Api> {
 /// pacer (two limiters on one frame; Reflex pauses there too).
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if wanted != 0 && crate::xefg::on() {
+    if wanted != 0 && crate::xefg::reserves_latency() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!("Anti-Lag 2: paused while XeSS frame generation uses Intel XeLL");
