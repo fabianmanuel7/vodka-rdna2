@@ -3,6 +3,8 @@
 ## 1.1.0-rx6600.2 — RX 6600 follow-up
 
 - Native XeSS-FG checks GPU capabilities before startup, cleans up failed initialization, and counts only SDK-confirmed generated frames.
+- Try the LarpCity #5638 solar tile counter on the verified stock VODKA shader pair. It avoids wave operations; set `LARP_SOLAR_COUNT=0` to compare with the original. This is a candidate fix, not yet measured on hardware.
+- Offer opt-in prewarm inspired by Sousa RC5, with smaller batches and memory-aware concurrency on 16/32 GB systems. The default remains no prewarm before Play.
 
 ## 1.1.0-rx6600.1 — Experimental desktop RX 6600 build
 
