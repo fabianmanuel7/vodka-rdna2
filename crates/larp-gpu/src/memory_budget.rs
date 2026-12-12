@@ -24,12 +24,58 @@ pub(crate) fn effective_compile_slots(max_threads: usize, headroom: Option<u64>)
     }
 }
 
+/// The most pipeline workers a PC's physical memory lets compile concurrently
+/// (~400–600 MB driver working set each; 32 GiB capped at 8 so PCs with
+/// background apps open do not exhaust physical RAM and thrash the pagefile, #239).
+pub(crate) fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 8,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+/// Limit the offline compiler like the game's automatic worker pool.
+/// Explicit --jobs keeps its existing override, but never bypasses pressure.
+pub(crate) fn automatic_slots(max: usize, ram_gib: Option<u64>, free: Option<u64>) -> usize {
+    effective_compile_slots(max.min(memory_cap(ram_gib)), free)
+}
+
+/// Approximate shader-container batch size, not a cap on total process RSS.
+/// A container is indivisible. Shrink under pressure and recover on the next batch.
+pub(crate) fn prepare_batch_bytes(ram_gib: Option<u64>, free: Option<u64>) -> usize {
+    let ceiling = match ram_gib {
+        Some(0..=16) => 64 << 20,
+        Some(17..=32) | None => 128 << 20,
+        Some(_) => 256 << 20,
+    };
+    free.map_or(ceiling, |h| (h / 64).clamp(16 << 20, ceiling)) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn offline_limits_track_ram_and_recover_between_batches() {
+        for (ram, slots, mb) in [(Some(15), 4, 64), (Some(16), 4, 64), (Some(24), 6, 128),
+            (Some(31), 8, 128), (Some(32), 8, 128), (Some(64), 16, 256), (None, 8, 128)] {
+            assert_eq!(automatic_slots(24, ram, None), slots);
+            assert_eq!(automatic_slots(1, ram, Some(0)), 1);
+            assert_eq!(automatic_slots(8, ram, Some(2 * GIB - 1)), 2);
+            assert_eq!(automatic_slots(8, ram, Some(2 * GIB)), slots.min(8));
+            assert_eq!(prepare_batch_bytes(ram, None), mb << 20);
+            assert_eq!(prepare_batch_bytes(ram, Some(0)), 16 << 20);
+            assert_eq!(prepare_batch_bytes(ram, Some(2 * GIB)), 32 << 20);
+            assert_eq!(prepare_batch_bytes(ram, Some(16 * GIB)), mb << 20);
+        }
+    }
 
     #[test]
     fn queue_cap_tightens_as_headroom_drops() {

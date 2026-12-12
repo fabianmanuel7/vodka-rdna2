@@ -1084,6 +1084,18 @@ pub fn compile_slots(max: usize) -> usize {
     crate::memory_budget::effective_compile_slots(max, crate::host::available_memory_headroom())
 }
 
+/// Automatic offline compilation also honors the live pool's installed-RAM limit.
+pub fn automatic_compile_slots(max: usize) -> usize {
+    let (ram, free) = make::offline_memory();
+    crate::memory_budget::automatic_slots(max, ram, free)
+}
+
+/// Resample between batches, never once per shader.
+pub fn prepare_batch_bytes() -> usize {
+    let (ram, free) = make::offline_memory();
+    crate::memory_budget::prepare_batch_bytes(ram, free)
+}
+
 /// Whether the program `hash` (16 hex digits) is one a run leaves out on this
 /// host because the driver's compiler crashes on it (`make::left_out_on_amd`):
 /// an offline warm of the cache leaves it out too.

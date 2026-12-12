@@ -1877,18 +1877,13 @@ fn crashes_amd(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| left_out_on_amd(&s.hash))
 }
 
-/// The most pipeline workers a PC's physical memory lets compile concurrently
-/// (~400–600 MB driver working set each; 32 GiB capped at 8 so PCs with
-/// background apps open do not exhaust physical RAM and thrash the pagefile, #239).
-fn memory_cap(ram_gib: Option<u64>) -> usize {
-    match ram_gib {
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 8,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
-        None => 8,
-    }
+use crate::memory_budget::memory_cap;
+
+/// Physical capacity and the tighter free resource from a single observation.
+pub(super) fn offline_memory() -> (Option<u64>, Option<u64>) {
+    let Some(m) = memory_status() else { return (None, None) };
+    let ram = (m.ull_total_phys > 0).then_some(m.ull_total_phys >> 30);
+    (ram, Some(m.ull_avail_phys.min(m.ull_avail_page_file)))
 }
 
 /// Steady worker count: three quarters of logical processors, capped by RAM.

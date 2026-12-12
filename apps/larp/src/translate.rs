@@ -201,7 +201,12 @@ pub fn run(
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     // Resample memory once per pool so pressure and recovery both take effect.
     let amd = larp_shader::emit::host_is_amd();
-    let threads = || worker_threads(jobs, logical, pipelines, amd, larp_gpu::pipeline::compile_slots);
+    let slots: fn(usize) -> usize = if jobs.is_some() {
+        larp_gpu::pipeline::compile_slots
+    } else {
+        larp_gpu::pipeline::automatic_compile_slots
+    };
+    let threads = || worker_threads(jobs, logical, pipelines, amd, slots);
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -897,9 +902,6 @@ impl Batcher {
     }
 }
 
-/// The bytes of shader containers [`prepare_shaders`] holds at once, about.
-const PREPARE_BATCH: usize = 256 << 20;
-
 /// Every shader container in the files under `paths`, by its bytes.
 fn each_container(paths: &[PathBuf], mut f: impl FnMut(std::borrow::Cow<'_, [u8]>)) {
     for root in paths {
@@ -970,7 +972,12 @@ pub fn prepare_shaders(
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     // Resample memory once per pool so pressure and recovery both take effect.
     let amd = larp_shader::emit::host_is_amd();
-    let threads = || worker_threads(jobs, logical, pipelines, amd, larp_gpu::pipeline::compile_slots);
+    let slots: fn(usize) -> usize = if jobs.is_some() {
+        larp_gpu::pipeline::compile_slots
+    } else {
+        larp_gpu::pipeline::automatic_compile_slots
+    };
+    let threads = || worker_threads(jobs, logical, pipelines, amd, slots);
     let done = AtomicUsize::new(0);
     let ok_count = AtomicUsize::new(0);
     let pipe_count = AtomicUsize::new(0);
@@ -1045,12 +1052,14 @@ pub fn prepare_shaders(
     };
 
     // Second pass: the containers counted, each once, a batch at a time.
-    let mut batcher = Batcher::new(PREPARE_BATCH);
+    let mut batcher = Batcher::new(larp_gpu::pipeline::prepare_batch_bytes());
     each_container(&paths, |bytes| {
         if seen.remove(&blake3::hash(&bytes))
             && let Some(batch) = batcher.push(bytes.into_owned())
         {
             prepare(&batch);
+            drop(batch);
+            batcher.max_bytes = larp_gpu::pipeline::prepare_batch_bytes();
         }
     });
     prepare(&batcher.rest());
