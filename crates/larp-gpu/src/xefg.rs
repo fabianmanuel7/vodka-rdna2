@@ -309,6 +309,7 @@ struct Running {
     xell: Handle,
     id: u32,
     flags: u32,
+    multiplier: u32,
     enabled: bool,
     tagged: bool,
     /// The frame id last given to `xellSleep`.
@@ -359,11 +360,11 @@ impl Meter {
         }
         self.last = Some(now);
         self.presents += 1;
-        self.shown += u64::from(shown.max(1));
+        self.shown += u64::from(shown);
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
             tracing::info!(
-                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
+                "XeSS frame generation: {:.1} presents a second, {:.1} pictures confirmed by SDK; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
                 f64::from(self.presents) / secs,
                 self.shown as f64 / secs,
                 self.longest_ms,
@@ -505,7 +506,7 @@ pub(crate) fn swap_chain(
         multiplier = actual,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 1, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running { fg, xell, id: 1, flags, multiplier: actual, enabled: false, tagged: false, slept: None, meter: Meter::new() });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Ok(Some(swap_chain))
@@ -588,18 +589,18 @@ pub(crate) fn tag(
     // kept by the next frame's dispatch only after this present).
     let code = unsafe {
         let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.vectors_size, rest));
-        if code == SUCCESS {
+        if code >= SUCCESS {
             code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
         }
-        if code == SUCCESS {
+        if code >= SUCCESS {
             code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
         }
-        if code == SUCCESS {
+        if code >= SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
         }
         code
     };
-    if code != SUCCESS {
+    if code < SUCCESS {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(code, "XeSS frame generation: a frame could not be tagged; presented as it is (said once)");
@@ -629,7 +630,15 @@ fn sleep(api: &Api, r: &mut Running) {
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        let code = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        if code < SUCCESS {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(code, on, "XeSS frame generation: change of enable state refused");
+            }
+            SHOWN_EACH.store(0, Relaxed);
+            return;
+        }
         r.enabled = on;
         if !on {
             r.meter.pauses += 1;
@@ -640,47 +649,67 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 
 /// Right before the present call: the frame's id handed to the swap chain.
 pub(crate) fn before_present() {
-    let running = held();
+    let mut running = held();
     // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
-    let Some(r) = running.as_ref() else { return };
+    let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     // SAFETY: live contexts.
     unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
-        (api.set_present_id)(r.fg, r.id);
+        let code = (api.set_present_id)(r.fg, r.id);
+        if code < SUCCESS {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(code, "XeSS frame generation: frame ID refused; pausing interpolation");
+            }
+            r.tagged = false;
+            set_enabled(api, r, false);
+        }
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
     }
 }
 
 /// Right after the present call: what the present showed.
-pub(crate) fn after_present() {
+pub(crate) fn after_present(present_ok: bool) {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let query = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
-    r.id = r.id.wrapping_add(1);
-    r.meter.presented(status.frames_presented);
+        (api.last_status)(r.fg, &mut status)
+    };
+    let shown = policy::confirmed_frames(
+        present_ok,
+        query,
+        status.frame_gen_result,
+        r.enabled && r.tagged && status.is_frame_gen_enabled != 0,
+        status.frames_presented,
+        r.multiplier,
+    );
+    SHOWN_EACH.store(if shown > 1 { shown } else { 0 }, Relaxed);
+    r.id = r.id.wrapping_add(1).max(1);
+    r.meter.presented(shown);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
-    if r.enabled && status.frame_gen_result < 0 {
+    if r.enabled && (query < SUCCESS || (query == SUCCESS && status.frame_gen_result < SUCCESS)) {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
         static SAID: AtomicU32 = AtomicU32::new(0);
         if SAID.fetch_add(1, Relaxed) < 20 {
-            tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
+            tracing::warn!(query, result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
         }
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+    if shown > 1 {
+        // host::presented already accounted for the real frame. Add only
+        // confirmed extras, not the latest multiplier times a whole sample.
+        let extra = u64::from(shown - 1);
+        crate::overlay::perf::presented_more(extra);
+        if GENERATED.fetch_add(extra, Relaxed) == 0 {
+            tracing::info!(shown, "XeSS frame generation: generating");
         }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
     }
 }

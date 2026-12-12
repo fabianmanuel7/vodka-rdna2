@@ -37,3 +37,19 @@ pub fn rollback(fg: impl FnOnce() -> i32, xell: impl FnOnce() -> i32) -> Result<
     }
     Ok(())
 }
+
+/// Only infer extra frames from the SDK's per-present result, never a user
+/// request or the last good multiplier. A reset can present just one frame.
+pub fn confirmed_frames(
+    present_ok: bool,
+    query: i32,
+    frame_result: i32,
+    enabled: bool,
+    frames: u32,
+    multiplier: u32,
+) -> u32 {
+    if !present_ok || query != 0 || frames > multiplier {
+        return 0;
+    }
+    if !enabled || frame_result != 0 { frames.min(1) } else { frames }
+}

@@ -14619,9 +14619,10 @@ impl Host {
                     crate::antilag::frame_type(false);
                 }
                 let (sync_interval, flags) = present_params();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                let result = p.swap_chain.Present(sync_interval, flags);
+                presented(result);
                 if xefg {
-                    crate::xefg::after_present();
+                    crate::xefg::after_present(result.0 == 0);
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
