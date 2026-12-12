@@ -1424,22 +1424,29 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+    input_resource_status(list, resource).0
+}
+
+/// Keep a failed alias copy distinct from an input that never needed one.
+/// Observe the original copy attempt only; retrying would mutate list state.
+pub(crate) fn input_resource_status<'a>(
+    list: &crate::host::HostList,
+    resource: This,
+) -> (Option<&'a ID3D12Resource>, Option<bool>) {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
-        return None;
+        return (None, None);
     }
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let alias = crate::resource::alias_of(resource).map(|source| crate::texture::alias(list, resource, source));
     #[cfg(feature = "diagnostics")]
-    if !aliased
+    if alias != Some(true)
         && let Some(t) = crate::resource::host_resource(resource)
         && crate::texture::title_written(t)
     {
         crate::texture::used(resource);
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = aliased;
     crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
-    crate::resource::host_resource(resource)
+    (crate::resource::host_resource(resource), alias)
 }
 
 /// The output's host copy: the title hands its upscaler an output in the

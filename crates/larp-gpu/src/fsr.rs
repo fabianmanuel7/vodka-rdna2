@@ -32,6 +32,8 @@ use windows::core::Interface;
 use crate::ffx::{self, Header};
 use crate::object::This;
 
+mod input_probe;
+
 /// `ffxCreateContextDescUpscale`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -138,6 +140,7 @@ pub fn version() -> Option<String> {
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    probe: Option<Mutex<input_probe::Probe>>,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -270,7 +273,9 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    let probe = (std::env::var("LARP_FSR_INPUT_TRACE").as_deref() == Ok("1"))
+        .then(|| Mutex::new(input_probe::Probe::default()));
+    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context), probe })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -357,10 +362,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
+        let mut aliases = [None; 7];
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
+                _ => {
+                    let (resource, alias) = crate::dlss::input_resource_status(list, named[i]);
+                    aliases[i] = alias;
+                    resource
+                }
             })
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
@@ -396,6 +406,22 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        }
+        if let Some(probe) = &runtime.probe {
+            let mut status = input_probe::Status { result, reset: title.reset != 0, ..Default::default() };
+            for i in 0..7 {
+                status.surface(i, !named[i].is_null(), host[i].is_some(), aliases[i]);
+            }
+            status.scalars(title.pre_exposure, title.frame_ms, title.jitter, title.vectors_scale);
+            let serial = probe.lock().unwrap_or_else(|e| e.into_inner()).observe(status);
+            if let Some(attempt) = serial {
+                tracing::info!(
+                    frame_begun = crate::frame::current(), attempt, ?status, lost = status.named & !status.host, ctx_flags,
+                    render = ?title.render, upscale = ?title.upscale, jitter = ?title.jitter,
+                    scale = ?title.vectors_scale, pre_exposure = title.pre_exposure, frame_ms = title.frame_ms,
+                    "FSR inputs: host dispatch (bits 0..6: color, depth, motion, exposure, reactive, composition, output)"
+                );
+            }
         }
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.

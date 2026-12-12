@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0-rx6600.4 — RX 6600 flicker test candidate
+
+- Correct the D3D12 resource states and access masks used for asynchronous compute barriers.
+- Guard two reads in the known stock distant-shadow shader when a ray misses. Apply the change in memory only when the original program and its binding declaration match.
+- Add opt-in render input diagnostics. The probe is off during an ordinary launch and does not change the graphics settings.
+- Compare against the .3 recovery candidate in the same scene. No settings reset or manual shader-cache deletion is needed.
+
 ## 1.1.0-rx6600.3 — RX 6600 recovery candidate
 
 - Use the installed solar tile counter by default when the launcher's default DXGI adapter is a desktop RX 6600. An explicit `LARP_SOLAR_COUNT=0` or `1` still wins.

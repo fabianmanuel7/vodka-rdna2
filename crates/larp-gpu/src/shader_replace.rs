@@ -39,6 +39,8 @@
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
 
+mod a1b2;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -357,6 +359,7 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
             }
         }
     }
+    let mut a1b2_views = false;
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let declared = key(name, ".views").ok_or_else(|| {
@@ -370,7 +373,13 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
                     key.0, key.1
                 ));
             }
-            let views = views(&path);
+            let views = std::fs::read_to_string(&path).map_err(|e| format!("unreadable: {e}")).and_then(|text| {
+                // Hash the same bytes that we parse. Never re-open an external sidecar.
+                if key == a1b2::KEY {
+                    a1b2_views = a1b2::stock_views(text.as_bytes());
+                }
+                views(&text)
+            });
             match views {
                 Ok((views, heap)) => {
                     let file = files.get_mut(&key).expect("checked above");
@@ -410,6 +419,12 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     }
     let enabled = std::env::var("LARP_SOLAR_COUNT").ok();
     let uncapped = std::env::var("LARP_UNCAPPED_VIEWS").ok();
+    let a1b2_mode = std::env::var_os("VODKA_A1B2");
+    let enabled_a1b2 = a1b2::enabled(a1b2_mode.as_deref(), uncapped.as_deref());
+    match a1b2::select(files.get_mut(&a1b2::KEY), a1b2_views, enabled_a1b2) {
+        Ok(()) => tracing::info!("a1b2: guarded distant shadows selected; awaiting host binding validation"),
+        Err(reason) => tracing::info!(reason, "a1b2: original shader selection retained"),
+    }
     let overlay = include_bytes!(concat!(env!("OUT_DIR"), "/solar-count.dxil"));
     match select_solar(&mut files, enabled.as_deref(), uncapped.as_deref(), overlay) {
         Ok(()) => tracing::info!("solar count: selected embedded shader; awaiting host binding validation"),
@@ -451,8 +466,7 @@ fn key(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, Shade
 /// descriptor is 32 bytes), optionally followed by the word `positions`
 /// ([`View`]); and a line `heap` for a replacement that also picks
 /// structures from the view heap. Whether it has that line.
-fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+fn views(text: &str) -> Result<(Vec<View>, bool), String> {
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
     for (n, line) in text.lines().enumerate() {
@@ -579,7 +593,6 @@ enum SolarSource {
 // Check original pack bytes before the container digest can be repaired.
 // Only the three known programs pay for SHA-256; no external sidecar is trusted.
 fn stock_solar(key: ReplacementKey, bytes: &[u8]) -> bool {
-    use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
     let expected = if key == COUNT {
         "28e2d8de7f754012c678d2fb01d4f98197f3b2a2f2e17742bb7fdf10d6e709ca"
     } else if key == WRITER {
@@ -589,6 +602,11 @@ fn stock_solar(key: ReplacementKey, bytes: &[u8]) -> bool {
     } else {
         return false;
     };
+    sha256_matches(bytes, expected)
+}
+
+fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
+    use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
     let Ok(len) = u32::try_from(bytes.len()) else { return false };
     let mut digest = [0u8; 32];
     // SAFETY: Windows 10+ SHA-256 pseudo-handle; valid nonoverlapping buffers
