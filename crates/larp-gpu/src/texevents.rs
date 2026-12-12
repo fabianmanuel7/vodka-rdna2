@@ -772,13 +772,10 @@ impl Hosted {
 
     fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-        let host = crate::host::host()?;
-        let texture = crate::resource::placed_host_texture(&self.title)?;
-        // SAFETY: plain queries on a live resource and device.
-        let (made, bytes) = unsafe {
-            let made = texture.GetDesc();
-            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-        };
+        // Use the actual allocation reported by the shim (including small-alignment fallback).
+        let (texture, bytes) = crate::resource::placed_host_texture(&self.title)?;
+        // SAFETY: plain query on a live resource.
+        let made = unsafe { texture.GetDesc() };
         // What the footprints go by ([`footprints`]).
         let d = &self.desc;
         let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
