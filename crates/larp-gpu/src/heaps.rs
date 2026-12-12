@@ -43,10 +43,12 @@
 //! submission may use it.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
-//! The driver call that makes a heap is made with no lock held; the heap is
+//! The driver call that makes a heap is made outside the pool lock; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
+mod growth;
+use growth::Growth;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -107,24 +109,20 @@ impl Heap {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    growth: Growth,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+const KINDS: usize = 4;
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready } }; KINDS]);
+static GROWTH: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -133,17 +131,17 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
-/// `POOLS` protects the table only: the heap is made with no lock held, so
+/// `POOLS` protects the table only: the heap is made outside the pool lock, so
 /// that a creation (a driver call of 128 MiB) never holds up the buffers the
 /// host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Only misses of the same kind wait for one another.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    // Some(None) means no room and growth prohibited; None means try growing.
+    let check = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -165,12 +163,18 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             }
             h.free_bytes -= len;
             h.empty_since = None;
-            return Some((h.heap.clone(), i, at));
+            return Some(Some((h.heap.clone(), i, at)));
         }
-        if pool.refused {
-            return None;
-        }
+        (!pool.growth.allowed(crate::host::now_ms)).then_some(None)
+    };
+    if let Some(result) = check() {
+        return result;
     }
+    growth::on_miss(&GROWTH[kind as usize], growth::serialize(), check, || grow(device, kind, len))
+}
+
+#[track_caller]
+fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -190,12 +194,16 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
+    let error = made.err().map(|e| e.code());
+    let Some(heap) = heap.filter(|_| error.is_none()) else {
+        let oom = error == Some(HRESULT(crate::object::E_OUTOFMEMORY));
         let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        let growth = &mut pools[kind as usize].growth;
+        let first = *growth == Growth::Ready;
+        growth.failed(oom, crate::host::now_ms());
+        drop(pools);
+        if first {
+            tracing::warn!(kind = kind as usize, ?error, retry = oom, "heap creation failed; using committed buffers");
         }
         return None;
     };
@@ -209,6 +217,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    pool.growth.succeeded();
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
