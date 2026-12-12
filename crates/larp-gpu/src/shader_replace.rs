@@ -71,7 +71,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
 }
 
 /// A resource bound by register, as `PSV0` lists it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
     /// structured), 6 to 9 UAV (the same, and structured with a counter).
@@ -155,6 +155,7 @@ type ReplacementKey = (ReplacementHash, &'static str);
 
 /// A usable file of the folder.
 struct File {
+    solar: SolarSource,
     path: PathBuf,
     /// The container, its digest set if the file's did not match.
     bytes: Vec<u8>,
@@ -403,6 +404,13 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    let enabled = std::env::var("LARP_SOLAR_COUNT").ok();
+    let uncapped = std::env::var("LARP_UNCAPPED_VIEWS").ok();
+    let overlay = include_bytes!(concat!(env!("OUT_DIR"), "/solar-count.dxil"));
+    match select_solar(&mut files, enabled.as_deref(), uncapped.as_deref(), overlay) {
+        Ok(()) => tracing::info!("solar count: selected embedded shader; awaiting host binding validation"),
+        Err(reason) => tracing::info!(reason, "solar count: original replacements retained"),
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -523,6 +531,71 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
+const COUNT: ReplacementKey = (ReplacementHash(0xeae3498e6553afa8), "compute");
+const WRITER: ReplacementKey = (ReplacementHash(0xb8f3f7979d6bbc50), "compute");
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SolarSource {
+    Other,
+    Stock,
+    Embedded,
+}
+
+// Check original pack bytes before the container digest can be repaired.
+// Only the two known programs pay for SHA-256; no external sidecar is trusted.
+fn stock_solar(key: ReplacementKey, bytes: &[u8]) -> bool {
+    use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let expected = if key == COUNT {
+        "28e2d8de7f754012c678d2fb01d4f98197f3b2a2f2e17742bb7fdf10d6e709ca"
+    } else if key == WRITER {
+        "bb6a0c16ec509927230f369ec1357d452dab06bb41c6f2221254439ea72e460e"
+    } else {
+        return false;
+    };
+    let Ok(len) = u32::try_from(bytes.len()) else { return false };
+    let mut digest = [0u8; 32];
+    // SAFETY: Windows 10+ SHA-256 pseudo-handle; valid nonoverlapping buffers
+    // for this synchronous call. No secret is required for an unkeyed hash.
+    let status = unsafe {
+        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, bytes.as_ptr(), len, digest.as_mut_ptr(), 32)
+    };
+    status == 0 && digest.iter().map(|b| format!("{b:02x}")).collect::<String>() == expected
+}
+
+fn select_solar(
+    files: &mut HashMap<ReplacementKey, File>,
+    enabled: Option<&str>,
+    uncapped: Option<&str>,
+    overlay: &[u8],
+) -> Result<(), &'static str> {
+    if enabled.is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off")) {
+        return Err("disabled");
+    }
+    if uncapped.is_some_and(|v| v.trim() == "1") {
+        return Err("uncapped views");
+    }
+    if overlay.is_empty() {
+        return Err("built without embedded DXIL");
+    }
+    if files.get(&WRITER).is_none_or(|f| f.solar != SolarSource::Stock) {
+        return Err("writer absent or not stock");
+    }
+    let count = files.get_mut(&COUNT).filter(|f| f.solar == SolarSource::Stock).ok_or("counter absent or not stock")?;
+    let mut candidate = overlay.to_vec();
+    let (bindings, digest_set) = validate_dxil(&mut candidate, ShaderKind::Compute, "compute")
+        .map_err(|_| "invalid embedded DXIL")?;
+    if bindings.iter().any(|b| !count.bindings.contains(b)) {
+        return Err("incompatible embedded bindings");
+    }
+    // Preserve .interface and .views. Both the manifest and compute PSO
+    // hash the actual selected bytecode, not merely the replacement name.
+    count.bytes = candidate;
+    count.bindings = bindings;
+    count.digest_set = digest_set;
+    count.solar = SolarSource::Embedded;
+    Ok(())
+}
+
 fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
@@ -531,7 +604,23 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         );
     };
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
-    let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
+    let solar = if stock_solar((hash, stage), &bytes) { SolarSource::Stock } else { SolarSource::Other };
+    let (bindings, digest_set) = validate_dxil(&mut bytes, kind, stage)?;
+    let file = File {
+        solar,
+        path: path.to_owned(),
+        bytes,
+        digest_set,
+        bindings,
+        views: Vec::new(),
+        heap: false,
+        interface: None,
+    };
+    Ok(((hash, stage), file))
+}
+
+fn validate_dxil(bytes: &mut [u8], kind: ShaderKind, stage: &str) -> Result<(Vec<Binding>, bool), String> {
+    let c = Container::parse(bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
     }
@@ -544,21 +633,12 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
-    let digest = larp_shader::emit::container_digest(&bytes);
+    let digest = larp_shader::emit::container_digest(bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
         bytes[4..20].copy_from_slice(&digest);
     }
-    let file = File {
-        path: path.to_owned(),
-        bytes,
-        digest_set,
-        bindings,
-        views: Vec::new(),
-        heap: false,
-        interface: None,
-    };
-    Ok(((hash, stage), file))
+    Ok((bindings, digest_set))
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -743,6 +823,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     *host = with;
     host.dxil = file.bytes.clone();
+    if file.solar == SolarSource::Embedded {
+        tracing::info!(hash, "solar count: applied embedded shader");
+    }
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -950,7 +1033,61 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplacementHash, key, retired};
+    use super::*;
+
+    #[test]
+    fn solar_fallback_is_atomic() {
+        let mut files = HashMap::new();
+        let stock = || File {
+            solar: SolarSource::Stock,
+            path: PathBuf::new(),
+            bytes: vec![11, 22],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+        };
+        files.insert(COUNT, stock());
+        assert_eq!(select_solar(&mut files, None, None, &[0]), Err("writer absent or not stock"));
+        files.insert(WRITER, stock());
+        for off in [" 0 ", "OFF"] {
+            assert_eq!(select_solar(&mut files, Some(off), None, &[0]), Err("disabled"));
+        }
+        assert_eq!(select_solar(&mut files, None, Some(" 1 "), &[0]), Err("uncapped views"));
+        assert_eq!(select_solar(&mut files, None, None, &[]), Err("built without embedded DXIL"));
+        assert_eq!(select_solar(&mut files, None, None, &[0]), Err("invalid embedded DXIL"));
+        files.get_mut(&COUNT).unwrap().solar = SolarSource::Other;
+        assert_eq!(select_solar(&mut files, None, None, &[0]), Err("counter absent or not stock"));
+        assert_eq!(files[&COUNT].bytes, [11, 22]);
+        assert_eq!(files[&WRITER].bytes, [11, 22]);
+    }
+
+    #[test]
+    fn embedded_solar_replaces_only_counter_if_built() {
+        let overlay = include_bytes!(concat!(env!("OUT_DIR"), "/solar-count.dxil"));
+        if overlay.is_empty() {
+            return;
+        }
+        let mut bytes = overlay.to_vec();
+        let (bindings, _) = validate_dxil(&mut bytes, ShaderKind::Compute, "compute").unwrap();
+        let stock = || File {
+            solar: SolarSource::Stock,
+            path: PathBuf::new(),
+            bytes: vec![0],
+            digest_set: false,
+            bindings: bindings.clone(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+        };
+        let mut files = HashMap::from([(COUNT, stock()), (WRITER, stock())]);
+        select_solar(&mut files, None, None, overlay).unwrap();
+        assert_eq!(files[&COUNT].solar, SolarSource::Embedded);
+        assert_eq!(files[&COUNT].bytes, bytes);
+        assert_eq!(files[&WRITER].bytes, [0]);
+        assert_eq!(files[&WRITER].solar, SolarSource::Stock);
+    }
 
     #[test]
     fn retired_replacements_match_whole_names_only() {
