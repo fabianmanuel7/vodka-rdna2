@@ -178,7 +178,7 @@ impl Config {
                     .map(Path::to_owned)
             })
             .unwrap_or_default();
-        let larp_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
+        let larp_exe = [beside]
             .into_iter()
             .flatten()
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -192,29 +192,15 @@ impl Config {
             })
             .find(|file| file.is_file())
             .unwrap_or_default();
-        let bindings = from_env("LARP_MNK_BINDINGS").unwrap_or_else(|| {
-            let file = game_dir.join("bindings.ini");
-            if file.is_absolute() && file.is_file() {
-                file
-            } else {
-                PathBuf::new()
-            }
-        });
-        let data_dir = from_env("LARP_DATA_DIR").unwrap_or_else(|| {
-            let packaged = game_dir.join("data");
-            if packaged.is_absolute() && packaged.is_dir() {
-                packaged
-            } else {
-                base.join("data")
-            }
-        });
+        // A test installation must never silently adopt another build's saves,
+        // game-adjacent settings, bindings or cache through inherited variables.
         Self {
             paths: Paths {
                 game_dir,
                 larp_exe,
-                data_dir,
-                bindings,
-                cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
+                data_dir: base.join("data"),
+                bindings: PathBuf::new(),
+                cache_dir: base.join("cache"),
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
             },
             ..Self::default()
@@ -484,6 +470,15 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experimental_defaults_use_only_the_launcher_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Config::initial(dir.path()).paths;
+        assert_eq!(paths.data_dir, dir.path().join("data"));
+        assert_eq!(paths.cache_dir, dir.path().join("cache"));
+        assert!(paths.bindings.as_os_str().is_empty());
+    }
 
     #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {

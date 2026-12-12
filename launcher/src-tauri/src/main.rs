@@ -7,7 +7,7 @@ mod pcsetup;
 mod process;
 mod runtimes;
 mod settings;
-mod updater;
+// Experimental builds intentionally do not compile the upstream updater.
 
 use std::{
     fs,
@@ -53,7 +53,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     Bootstrap {
-        app_version: updater::CURRENT_VERSION.to_owned(),
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
@@ -94,10 +94,10 @@ fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values)
 fn load_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
-    game_dir: PathBuf,
+    data_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+    let target = bindings::resolve_path(&bindings_path, &data_dir, &state.base);
     reply(bindings::load(&target))
 }
 
@@ -105,11 +105,11 @@ fn load_bindings(
 fn save_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
-    game_dir: PathBuf,
+    data_dir: PathBuf,
     bindings: bindings::Bindings,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+    let target = bindings::resolve_path(&bindings_path, &data_dir, &state.base);
     reply(bindings::save(&target, bindings))
 }
 
@@ -117,10 +117,10 @@ fn save_bindings(
 fn reset_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
-    game_dir: PathBuf,
+    data_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+    let target = bindings::resolve_path(&bindings_path, &data_dir, &state.base);
     reply(bindings::save(&target, bindings::Bindings::default()))
 }
 
@@ -203,37 +203,6 @@ async fn import_runtime(
         reply(runtime_operation(&state, &larp_exe, |root| {
             runtimes::import(&app, root, &id, &files)
         }))
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
-        .await
-        .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn install_update(
-    app: AppHandle,
-    state: State<'_, Launcher>,
-    larp_exe: PathBuf,
-) -> Reply<updater::UpdateInfo> {
-    let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        reply((|| {
-            let _operation = state
-                .operations
-                .try_lock()
-                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
-            ensure!(
-                !state.runner.busy(),
-                "Stop VODKA before installing an update"
-            );
-            updater::install_and_restart(&app, &state.base, &larp_exe)
-        })())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -326,19 +295,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            updater::cleanup_old_launcher();
-            let user_data = Path::new("F:/UserData");
-            let portable = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| dir.join("launcher-config.json").is_file());
-            let base = if let Some(dir) = portable {
-                dir
-            } else if user_data.is_dir() {
-                user_data.join("vodka-rdna-launcher")
-            } else {
-                app.path().app_config_dir()?
-            };
+            // Do not inherit another build's portable config or F:/UserData profile.
+            let base = app.path().app_config_dir()?;
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
@@ -373,8 +331,6 @@ fn main() {
             runtime_status,
             install_runtimes,
             import_runtime,
-            check_update,
-            install_update,
             open_logs,
             open_link,
             pc_checks,

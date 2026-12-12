@@ -151,12 +151,12 @@ impl Default for Bindings {
     }
 }
 
-pub fn resolve_path(bindings: &Path, game_dir: &Path, base: &Path) -> PathBuf {
+pub fn resolve_path(bindings: &Path, data_dir: &Path, base: &Path) -> PathBuf {
     if !bindings.as_os_str().is_empty() {
         return bindings.to_owned();
     }
-    if !game_dir.as_os_str().is_empty() {
-        return game_dir.join("bindings.ini");
+    if !data_dir.as_os_str().is_empty() {
+        return data_dir.join("bindings.ini");
     }
     base.join("bindings.ini")
 }

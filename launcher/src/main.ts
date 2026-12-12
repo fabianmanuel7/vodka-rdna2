@@ -1,3 +1,4 @@
+import { amdQuality, isRx6600, saveRx6600Launch } from './rx6600'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -74,8 +75,6 @@ import type {
   SprintMode,
   StoredLogLine,
   Tab,
-  UpdateInfo,
-  UpdateProgress,
   Values,
 } from './types'
 import './theme.css'
@@ -135,11 +134,6 @@ let stopping = false
 let runtimeBusy = false
 let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
-let updateInfo: UpdateInfo | undefined
-let updateChecking = false
-let updateInstalling = false
-let updateProgress: UpdateProgress | undefined
-let updateDismissed = false
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
@@ -782,9 +776,6 @@ function updateChrome(): void {
     } else if (starting) {
       statusDot.classList.add('live')
       statusText.textContent = 'Starting…'
-    } else if (updateInstalling) {
-      statusDot.classList.add('live')
-      statusText.textContent = 'Updating…'
     } else if (runtimeBusy) {
       statusDot.classList.add('live')
       statusText.textContent = 'Installing…'
@@ -819,23 +810,22 @@ function updateChrome(): void {
         : t('Play')
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    quickLaunch.disabled = stopping || starting || runtimeBusy || (!isRunning && !ready)
     quickLaunch.title = !isRunning && !ready ? 'Finish setup on the Play page first' : ''
   }
 
   updateHeroButtons()
   updateShaderDrawer()
   updateSyncPill()
-  drawUpdateUi()
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
+    btn.disabled = isBusyProcess() || runtimeBusy || !config.paths.larpExe
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
+    btn.disabled = isBusyProcess() || runtimeBusy || btn.dataset.unavailable === 'true'
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
+    btn.disabled = isBusyProcess() || runtimeBusy || !config.paths.larpExe
   }
 }
 
@@ -1157,7 +1147,7 @@ function renderXessBannerOnPlay(): string {
   const missing = packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')
   if (!missing) return ''
   const unavailable = !config.paths.larpExe
-  const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
+  const disabled = unavailable || runtimeBusy || isBusyProcess()
   return `
     <div class="mfg-inline-bar is-missing">
       <div class="mfg-inline-info">
@@ -1567,6 +1557,7 @@ function renderUpscalingCallout(): string {
         </div>
         <div class="callout-actions">
           <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply FSR Quality</button>
+          ${isRx6600(hardware?.gpu) ? `<button type="button" class="btn sm" data-action="apply-rx6600" title="Series S · 1920×1080 · FSR Quality · 60 fps cap · Frame generation off">RX 6600 · Series S + 1080p + FSR</button>` : ''}
         </div>
       </div>`
   }
@@ -1603,7 +1594,7 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
   ]
   const unavailable = !config.paths.larpExe
-  const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
+  const disabled = unavailable || runtimeBusy || isBusyProcess()
   return features
     .filter(({ enabled, id }) => enabled && packages.some(pkg => pkg.id === id && pkg.status === 'Missing'))
     .map(({ id, label }) => `
@@ -1752,7 +1743,7 @@ async function refreshBindings(notify = false): Promise<void> {
   try {
     const payload = await invoke<BindingsPayload>('load_bindings', {
       bindingsPath: config.paths.bindings,
-      gameDir: config.paths.gameDir,
+      dataDir: config.paths.dataDir,
     })
     bindingsState = payload.bindings
     bindingsPath = payload.path
@@ -1774,7 +1765,7 @@ async function persistBindings(label = 'Saved'): Promise<void> {
   try {
     const payload = await invoke<BindingsPayload>('save_bindings', {
       bindingsPath: config.paths.bindings,
-      gameDir: config.paths.gameDir,
+      dataDir: config.paths.dataDir,
       bindings: bindingsState,
     })
     bindingsState = payload.bindings
@@ -2965,7 +2956,7 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
         setNotice(`Data folder changed. Existing saves in "${previous}" were not moved — use PC Setup → Import Saves if you want to copy them here.`)
       }
     }
-    if (key === 'bindings' || key === 'gameDir') {
+    if (key === 'bindings' || key === 'dataDir') {
       bindingsState = undefined
       await refreshBindings()
     }
@@ -3225,16 +3216,8 @@ function applyBestPreset(): void {
     values.reflex = 'on'
     void flushSettingWrites('DLSS Quality + DLSS FG 2× + Reflex')
   } else {
-    pendingSettingWrites.upscaler = 'fsr'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = 'off'
-    pendingSettingWrites.frame_generator = 'fsr'
-    pendingSettingWrites.frame_rate = '60'
-    values.upscaler = 'fsr'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = 'off'
-    values.frame_generator = 'fsr'
-    values.frame_rate = '60'
+    Object.assign(pendingSettingWrites, amdQuality)
+    Object.assign(values, amdQuality)
     void flushSettingWrites('FSR Quality, 60 fps cap, frame generation off')
   }
   refreshSettingsViewPreservingFocus()
@@ -3248,7 +3231,7 @@ async function resetActiveSettingsTab(): Promise<void> {
     try {
       const payload = await invoke<BindingsPayload>('reset_bindings', {
         bindingsPath: config.paths.bindings,
-        gameDir: config.paths.gameDir,
+        dataDir: config.paths.dataDir,
       })
       bindingsState = payload.bindings
       bindingsPath = payload.path
@@ -3607,6 +3590,23 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'apply-best-preset':
       applyBestPreset()
       break
+    case 'apply-rx6600': {
+      if (!isRx6600(hardware?.gpu) || isNvidiaGpu()) break
+      if (!config.paths.dataDir.trim()) {
+        setNotice('Configure Data Directory in Settings → Game & Paths to save settings.ini.', true)
+        break
+      }
+      if (triggerBtn) triggerBtn.disabled = true
+      try {
+        await saveRx6600Launch(config.launch, saveConfig)
+        applyBestPreset()
+      } catch (error) {
+        setNotice(error, true)
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false
+      }
+      break
+    }
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
@@ -3722,137 +3722,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     }
-    case 'check-update':
-      await checkForUpdates(true)
-      break
-    case 'install-update':
-      await installUpdate()
-      break
-    case 'dismiss-update':
-      updateDismissed = true
-      drawUpdateUi()
-      break
-  }
-}
-
-/* ============================================================================
- * Auto-Updater (GitHub Releases, git.gtahub.st mirror)
- * ============================================================================ */
-
-function drawUpdateUi(): void {
-  const version = boot?.appVersion || '0.2.0'
-  const railBtn = el<HTMLButtonElement>('rail-update-btn')
-  if (railBtn) {
-    railBtn.disabled = updateChecking || updateInstalling
-    railBtn.classList.toggle('has-update', Boolean(updateInfo?.updateAvailable))
-    if (updateInstalling) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Updating…</span>`
-    } else if (updateChecking) {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Checking…</span>`
-    } else if (updateInfo?.updateAvailable) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update v${esc(updateInfo.latestVersion)}</span>`
-      railBtn.title = `VODKA v${updateInfo.latestVersion} is available — click to install`
-    } else {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Check updates</span>`
-      railBtn.title = `VODKA v${version} — check for updates (vodka-rdna on GitHub)`
-    }
-  }
-
-  const banner = el('update-banner')
-  if (!banner) return
-  const show = updateInstalling || (Boolean(updateInfo?.updateAvailable) && !updateDismissed)
-  banner.hidden = !show
-  if (!show) return
-
-  if (updateInstalling) {
-    const p = updateProgress
-    const msg = p?.message || 'Preparing update…'
-    const hasTotal = p?.total != null && p.total > 0
-    const pct = hasTotal ? Math.min(100, Math.round((p!.bytes / p!.total!) * 100)) : null
-    const detail =
-      p?.stage === 'downloading' && hasTotal
-        ? `${formatBytes(p.bytes)} / ${formatBytes(p.total!)} (${pct}%)`
-        : p?.stage === 'downloading' && p.bytes > 0
-          ? formatBytes(p.bytes)
-          : ''
-    banner.innerHTML = `
-      <div class="update-banner-head">
-        <div class="update-banner-copy">
-          <strong>${esc(msg)}</strong>
-          ${detail ? `<small>${esc(detail)}</small>` : ''}
-        </div>
-      </div>
-      <div class="update-banner-track${pct == null ? ' indeterminate' : ''}">
-        <div class="update-banner-fill" style="width:${pct ?? 35}%"></div>
-      </div>`
-    return
-  }
-
-  if (updateInfo?.updateAvailable) {
-    const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
-    const busy = isBusyProcess() || runtimeBusy
-    banner.innerHTML = `
-      <div class="update-banner-head">
-        <div class="update-banner-copy">
-          <strong>VODKA v${esc(updateInfo.latestVersion)} is available</strong>
-          <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
-        </div>
-        <div class="update-banner-actions">
-          <button type="button" class="btn sm ghost" data-action="dismiss-update">Later</button>
-          <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
-            <span>Update &amp; Restart</span>
-          </button>
-        </div>
-      </div>`
-  }
-}
-
-async function checkForUpdates(manual: boolean): Promise<void> {
-  if (updateChecking || updateInstalling) return
-  if (manual && updateInfo?.updateAvailable && updateDismissed) {
-    updateDismissed = false
-    drawUpdateUi()
-    return
-  }
-  updateChecking = true
-  drawUpdateUi()
-  try {
-    const info = await invoke<UpdateInfo>('check_update')
-    updateInfo = info
-    if (info.updateAvailable) {
-      updateDismissed = false
-    } else if (manual) {
-      setNotice(`VODKA v${info.currentVersion} is up to date.`)
-    }
-  } catch (error) {
-    if (manual) setNotice(error, true)
-  } finally {
-    updateChecking = false
-    drawUpdateUi()
-  }
-}
-
-async function installUpdate(): Promise<void> {
-  if (updateInstalling) return
-  if (isBusyProcess()) {
-    setNotice('Stop VODKA before installing an update.', true)
-    return
-  }
-  if (runtimeBusy) {
-    setNotice('Wait for runtime installation to finish before updating.', true)
-    return
-  }
-  updateInstalling = true
-  updateDismissed = false
-  updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
-  updateChrome()
-  try {
-    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
-  } catch (error) {
-    updateInstalling = false
-    updateProgress = undefined
-    setNotice(error, true)
-    updateChrome()
   }
 }
 
@@ -4333,10 +4202,8 @@ function syncShellTranslations(): void {
   if (kofiTitle) kofiTitle.textContent = t('Support VODKA')
   const kofiSub = document.querySelector<HTMLElement>('.rail-link.kofi small')
   if (kofiSub) kofiSub.textContent = t('Buy me a Ko-fi')
-  const updateLabel = document.querySelector<HTMLElement>('#rail-update-btn .rail-update-label')
-  if (updateLabel && !updateInfo?.updateAvailable && !updateInstalling) {
-    updateLabel.textContent = t('Check updates')
-  }
+  const versionLabel = el<HTMLElement>('rx6600-version')
+  if (versionLabel) versionLabel.textContent = 'v' + boot.appVersion
   const shadersSpan = document.querySelector<HTMLElement>('.actionbar [data-process="shaders"] span')
   if (shadersSpan) shadersSpan.textContent = t('Prepare Shaders')
   const drawerTitle = document.querySelector<HTMLElement>('.drawer-head-title span')
@@ -4376,10 +4243,9 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (vodka-rdna on GitHub)">
-              <span class="rail-update-ver">v0.2.0</span>
-              <span class="rail-update-label">Check updates</span>
-            </button>
+            <div class="rail-update-btn" title="Experimental build · manual updates only">
+              <span class="rail-update-ver" id="rx6600-version"></span>
+            </div>
           </div>
         </aside>
 
@@ -4390,7 +4256,6 @@ function mountShell(): void {
                 <h1 class="page-title" id="topbar-title">Play</h1>
                 <p class="page-meta" id="topbar-meta"></p>
               </header>
-              <div class="update-banner" id="update-banner" role="region" aria-label="VODKA update" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
             </div>
@@ -4482,10 +4347,6 @@ async function main(): Promise<void> {
       updateTopbarLiveChip()
       if (tab === 'Runtimes') drawRuntimeProgress()
     }),
-    listen<UpdateProgress>('update-progress', ({ payload }) => {
-      updateProgress = payload
-      drawUpdateUi()
-    }),
   ])
 
   applyThemeToDocument(config.theme)
@@ -4508,11 +4369,6 @@ async function main(): Promise<void> {
   if (config.paths.larpExe) {
     void refreshRuntimes(false)
   }
-  drawUpdateUi()
-  window.setTimeout(() => {
-    void checkForUpdates(false)
-  }, 1200)
-
   // First start: open PC Setup once so new users see the recommended fixes.
   let setupSeen = true
   try {

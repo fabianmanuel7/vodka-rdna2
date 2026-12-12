@@ -199,13 +199,9 @@ pub fn run(
     }
     let device = open_host(pipelines, Host::new)?.map(|h| (h, host::stub_ps()));
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let threads = worker_threads(
-        jobs,
-        logical,
-        pipelines,
-        larp_shader::emit::host_is_amd(),
-        larp_gpu::pipeline::compile_slots,
-    );
+    // Resample memory once per pool so pressure and recovery both take effect.
+    let amd = larp_shader::emit::host_is_amd();
+    let threads = || worker_threads(jobs, logical, pipelines, amd, larp_gpu::pipeline::compile_slots);
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -222,7 +218,7 @@ pub fn run(
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             let named = AtomicUsize::new(0);
-            pool(threads.min(jobs.len()), device.as_ref(), |device| {
+            pool(threads().min(jobs.len()), device.as_ref(), |device| {
                 if larp_tracy::ON {
                     let n = named.fetch_add(1, Ordering::Relaxed);
                     larp_tracy::thread_name(&format!("larp-translate-{n}"));
@@ -850,8 +846,8 @@ fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) + S
 /// which commits memory of its own: at most as many as a run's workers
 /// (three quarters of the processors, 2 to 24, at most 8 on an AMD card
 /// (`amd`), `larp_gpu::pipeline`; an explicit `jobs` 1 to 24, as
-/// `LARP_PIPELINE_WORKERS` is), and of those what the commit headroom
-/// allows (`slots`, `larp_gpu::pipeline::compile_slots`). At least one.
+/// `LARP_PIPELINE_WORKERS` is), and of those what physical RAM and commit
+/// allow (`slots`, `larp_gpu::pipeline::compile_slots`). At least one.
 fn worker_threads(
     jobs: Option<usize>,
     logical: usize,
@@ -972,13 +968,9 @@ pub fn prepare_shaders(
     }
 
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let threads = worker_threads(
-        jobs,
-        logical,
-        pipelines,
-        larp_shader::emit::host_is_amd(),
-        larp_gpu::pipeline::compile_slots,
-    );
+    // Resample memory once per pool so pressure and recovery both take effect.
+    let amd = larp_shader::emit::host_is_amd();
+    let threads = || worker_threads(jobs, logical, pipelines, amd, larp_gpu::pipeline::compile_slots);
     let done = AtomicUsize::new(0);
     let ok_count = AtomicUsize::new(0);
     let pipe_count = AtomicUsize::new(0);
@@ -1003,7 +995,7 @@ pub fn prepare_shaders(
     };
     let prepare = |batch: &[Vec<u8>]| {
         let next = AtomicUsize::new(0);
-        pool(threads.min(batch.len()), device.as_ref(), |device| {
+        pool(threads().min(batch.len()), device.as_ref(), |device| {
             while let Some(bytes) = batch.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let hash = name(bytes);
                 if !only.is_empty() && !only.contains(&hash) {

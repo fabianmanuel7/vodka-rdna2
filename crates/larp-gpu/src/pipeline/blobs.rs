@@ -25,7 +25,7 @@
 //!   insert or a removal and never over a disk call, and the count of
 //!   bytes queued ([`ByteGate`]), which a pipeline worker waits on, before
 //!   it takes the map, while the queue is full (at most 256 MiB, or an
-//!   eighth of the commit headroom); a title thread does not wait, and its
+//!   eighth of free RAM or commit, whichever is tighter); a title thread does not wait, and its
 //!   blob is then not kept. What the queue holds
 //!   when the process is killed is lost and compiled again by the next run.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
@@ -302,29 +302,10 @@ fn path_of(dir: &Path, name: &str) -> PathBuf {
     dir.join(&name[..split]).join(&name[split..])
 }
 
-/// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
-/// the first 16 bytes of its blake3 hash; the blob follows.
-const TAG: &[u8; 8] = b"VICBLOB1";
-const HEADER: usize = 8 + 8 + 16;
-
-fn header(blob: &[u8]) -> [u8; HEADER] {
-    let mut header = [0u8; HEADER];
-    header[..8].copy_from_slice(TAG);
-    header[8..16].copy_from_slice(&(blob.len() as u64).to_le_bytes());
-    header[16..].copy_from_slice(&blake3::hash(blob).as_bytes()[..16]);
-    header
-}
-
-fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.len() <= HEADER || &bytes[..8] != TAG {
-        return None;
-    }
-    let payload = &bytes[HEADER..];
-    let expected = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    (expected == payload.len() as u64
-        && bytes[16..HEADER] == blake3::hash(payload).as_bytes()[..16])
-        .then_some(payload)
-}
+mod payload;
+use payload::{HEADER, Payload, header};
+#[cfg(test)]
+use payload::validated_payload;
 
 fn hex_pair(pair: &[u8; 2]) -> Option<u8> {
     let digit = |b: u8| char::from(b).to_digit(16).map(|n| n as u8);
@@ -503,7 +484,7 @@ pub(crate) fn on_disk(name: &str) -> bool {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(Payload),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -513,7 +494,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(Payload::queued(Arc::clone(blob)));
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -522,8 +503,7 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
+        Ok(bytes) => Payload::from_disk(bytes).map_or(Found::Damaged, Found::Blob),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -637,11 +617,12 @@ pub(crate) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
+        Found::Blob(owner) => {
+            let blob = owner.as_slice();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                create(Some(blob))
             };
             match made {
                 Ok(pso) => {
@@ -792,11 +773,6 @@ impl ByteGate {
 /// The blobs' bytes queued for the writers ([`ByteGate`]).
 static QUEUED_BYTES: ByteGate = ByteGate::new();
 
-/// The most bytes queued for the writers at once, and at least what an
-/// eighth of the commit headroom allows ([`queue_cap`]).
-const QUEUE_CAP: u64 = 256 << 20;
-const QUEUE_FLOOR: u64 = 16 << 20;
-
 /// How long a pipeline worker (`super::make`) waits for room before its
 /// blob is not kept. Bounds the wait where a writer has stopped or the
 /// disk does not answer. A blob not kept is compiled again: by the next
@@ -820,13 +796,6 @@ pub(crate) fn waits_for_room() {
 /// How long this thread's blobs wait for room ([`waits_for_room`]).
 fn room_patience() -> Duration {
     if WAITS_FOR_ROOM.get() { ROOM_PATIENCE } else { Duration::ZERO }
-}
-
-/// What the writers' queue may hold: an eighth of the commit headroom
-/// (`crate::host::available_commit_headroom`), between [`QUEUE_FLOOR`] and
-/// [`QUEUE_CAP`]; the cap if the headroom is not known.
-fn queue_cap(headroom: Option<u64>) -> u64 {
-    headroom.map_or(QUEUE_CAP, |h| (h / 8).clamp(QUEUE_FLOOR, QUEUE_CAP))
 }
 
 /// Set by [`save_soon`]: the next writer to take a job appends the list of
@@ -897,7 +866,7 @@ fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
 /// [`ROOM_PATIENCE`], none for a title thread) is not kept.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     let len = blob.len() as u64;
-    let cap = queue_cap(crate::host::available_commit_headroom());
+    let cap = crate::memory_budget::queue_cap(crate::host::available_memory_headroom());
     let patience = room_patience();
     let began = Instant::now();
     let room = QUEUED_BYTES.acquire(len, cap, patience);
@@ -1242,9 +1211,6 @@ mod tests {
         std::fs::remove_dir(root)
     }
 
-    const MIB: u64 = 1 << 20;
-    const GIB: u64 = 1 << 30;
-
     /// Whether `f`, run on a thread of its own, returns within `within`.
     fn returns_within<T: Send + 'static>(
         f: impl FnOnce() -> T + Send + 'static,
@@ -1310,20 +1276,6 @@ mod tests {
         });
         assert_eq!(worker.join().unwrap(), ROOM_PATIENCE);
         assert_eq!(room_patience(), Duration::ZERO, "marked on the worker's thread only");
-    }
-
-    #[test]
-    fn queue_cap_tightens_as_commit_headroom_drops() {
-        assert_eq!(queue_cap(None), QUEUE_CAP);
-        assert_eq!(queue_cap(Some(64 * GIB)), QUEUE_CAP);
-        assert_eq!(queue_cap(Some(GIB)), GIB / 8);
-        assert_eq!(queue_cap(Some(0)), QUEUE_FLOOR);
-        let mut last = 0;
-        for headroom in (0..=8 * GIB).step_by(64 * MIB as usize) {
-            let cap = queue_cap(Some(headroom));
-            assert!(cap >= last && (QUEUE_FLOOR..=QUEUE_CAP).contains(&cap));
-            last = cap;
-        }
     }
 
     #[test]

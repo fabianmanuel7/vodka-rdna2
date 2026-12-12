@@ -8,7 +8,7 @@ runtime and AMD FidelityFX with get-runtimes.ps1, which checks each file against
 Then it starts the game.
 .PARAMETER Game
 Your copy of the game: its folder, or game_scarlett_master.exe in it. Asked for once and
-remembered in play.txt beside vodka.exe.
+remembered in play-rx6600.txt beside vodka.exe.
 .PARAMETER Console
 series-x (default) or series-s. Series S needs less card memory.
 .PARAMETER Resolution
@@ -16,8 +16,8 @@ The output size, such as 1920x1080 or 2560x1440. Default: the game's own (4K on 
 .PARAMETER FrameRate
 The frame rate cap. Default 60 (the game's own is 30).
 .NOTES
-Saves, settings and caches are the launcher's (vodka-launcher.exe): %APPDATA%\app.vglalala.vodka-rdna\data
-and \cache, or the folders its launcher-config.json names. LARP_DATA_DIR and LARP_CACHE_DIR override them.
+Saves, settings and caches are the launcher's (vodka-launcher.exe): %APPDATA%\app.fabianmanuel7.vodka-rx6600\data
+and \cache, or the folders its launcher-config.json names. Inherited data/cache paths are ignored.
 .EXAMPLE
 .\play.ps1 -Game 'D:\Games\MyGame'
 #>
@@ -33,7 +33,7 @@ $here = $PSScriptRoot
 $exe = Join-Path $here 'vodka.exe'
 if (-not (Test-Path -LiteralPath $exe)) { throw "vodka.exe is not beside this script ($here)." }
 
-$note = Join-Path $here 'play.txt'
+$note = Join-Path $here 'play-rx6600.txt'
 if (-not $Game -and (Test-Path -LiteralPath $note)) { $Game = (Get-Content -LiteralPath $note -TotalCount 1).Trim() }
 if (-not $Game) { $Game = (Read-Host 'The folder of your copy of the game').Trim('"', ' ') }
 if (Test-Path -LiteralPath $Game -PathType Container) { $Game = Join-Path $Game 'game_scarlett_master.exe' }
@@ -55,31 +55,28 @@ if ($need) {
     & (Join-Path $here 'scripts\get-runtimes.ps1') -Destination $here -Components $need
 }
 
-# The launcher's folders, so the two share saves and the compiled caches: its config beside
-# vodka.exe (a portable install) or in its own AppData folder; without one, its defaults.
-$base = if (Test-Path -LiteralPath 'F:\UserData' -PathType Container) { 'F:\UserData\vodka-rdna-launcher' } else { Join-Path $env:APPDATA 'app.vglalala.vodka-rdna' }
+# Share only the experimental launcher's profile. Never inherit portable or game-adjacent data.
+$base = Join-Path $env:APPDATA 'app.fabianmanuel7.vodka-rx6600'
+$cfg = Join-Path $base 'launcher-config.json'
 $paths = $null
-foreach ($cfg in @((Join-Path $here 'launcher-config.json'), (Join-Path $base 'launcher-config.json'))) {
-    if (Test-Path -LiteralPath $cfg -PathType Leaf) {
-        $base = Split-Path -LiteralPath $cfg
-        try { $paths = (Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json).paths } catch { }
-        break
-    }
+if (Test-Path -LiteralPath $cfg -PathType Leaf) {
+    $paths = (Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json).paths
 }
-$gameData = Join-Path (Split-Path -LiteralPath $Game) 'data'
-$dataDir = if ($paths -and $paths.dataDir) { $paths.dataDir } elseif (Test-Path -LiteralPath $gameData -PathType Container) { $gameData } else { Join-Path $base 'data' }
+$dataDir = if ($paths -and $paths.dataDir) { $paths.dataDir } else { Join-Path $base 'data' }
 $cacheDir = if ($paths -and $paths.cacheDir) { $paths.cacheDir } else { Join-Path $base 'cache' }
+$bindings = if ($paths -and $paths.bindings) { $paths.bindings } else { Join-Path $dataDir 'bindings.ini' }
 
 # Set for this run only: a window that runs the script again starts clean.
-$names = 'LARP_FSR_PATH', 'LARP_RESOLUTION', 'LARP_FRAME_RATE', 'LARP_DATA_DIR', 'LARP_CACHE_DIR'
+$names = 'LARP_FSR_PATH', 'LARP_RESOLUTION', 'LARP_FRAME_RATE', 'LARP_DATA_DIR', 'LARP_CACHE_DIR', 'LARP_MNK_BINDINGS'
 $saved = @{}
 foreach ($k in $names) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
 try {
     if (-not $env:LARP_FSR_PATH) { $env:LARP_FSR_PATH = Join-Path $here 'fsr' }
     if ($Resolution) { $env:LARP_RESOLUTION = $Resolution }
     if ($PSBoundParameters.ContainsKey('FrameRate') -or -not $env:LARP_FRAME_RATE) { $env:LARP_FRAME_RATE = "$FrameRate" }
-    if (-not $env:LARP_DATA_DIR) { $env:LARP_DATA_DIR = $dataDir }
-    if (-not $env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR = $cacheDir }
+    $env:LARP_DATA_DIR = $dataDir
+    $env:LARP_CACHE_DIR = $cacheDir
+    $env:LARP_MNK_BINDINGS = $bindings
     New-Item -ItemType Directory -Force -Path $env:LARP_DATA_DIR, $env:LARP_CACHE_DIR | Out-Null
     Write-Host "Saves and settings: $env:LARP_DATA_DIR"
     Write-Host 'Starting. The first start compiles shaders and pipelines: 10 to 25 minutes at the start screen.'

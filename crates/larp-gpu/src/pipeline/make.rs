@@ -1668,25 +1668,7 @@ fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
 }
 
-/// The commit/physical RAM headroom under which bulk compilation is throttled to
-/// [`THROTTLED_WORKERS`] ([`wait_for_commit_headroom`], and offline
-/// [`effective_compile_slots`]).
-const COMMIT_LOW_BYTES: u64 = 2 << 30;
-/// The workers that keep compiling while memory headroom is low.
-const THROTTLED_WORKERS: usize = 2;
-
-/// How many of `max_threads` offline compile threads (`larp` `translate` /
-/// `prepare-shaders --pipelines`) may compile at once with
-/// `commit_headroom` bytes left: all of them when it is not known or at
-/// [`COMMIT_LOW_BYTES`] and over, [`THROTTLED_WORKERS`] under it, as a
-/// run's bulk compile ([`wait_for_commit_headroom`]). Never none.
-pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Option<u64>) -> usize {
-    let max = max_threads.max(1);
-    match commit_headroom {
-        Some(headroom) if headroom < COMMIT_LOW_BYTES => max.min(THROTTLED_WORKERS),
-        _ => max,
-    }
-}
+use crate::memory_budget::{COMMIT_LOW_BYTES, THROTTLED_WORKERS};
 
 /// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation,
 /// cap extra workers (`worker >= 2`) if Windows commit headroom OR available
@@ -2100,23 +2082,6 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const GIB: u64 = 1 << 30;
-
-    #[test]
-    fn offline_compile_slots_follow_the_bulk_throttle() {
-        // Not known, or at the throttle's line and over: every thread.
-        assert_eq!(effective_compile_slots(24, None), 24);
-        assert_eq!(effective_compile_slots(24, Some(64 * GIB)), 24);
-        assert_eq!(effective_compile_slots(24, Some(COMMIT_LOW_BYTES)), 24);
-        // Under it: as many as a throttled run keeps compiling.
-        assert_eq!(effective_compile_slots(24, Some(COMMIT_LOW_BYTES - 1)), THROTTLED_WORKERS);
-        assert_eq!(effective_compile_slots(24, Some(0)), THROTTLED_WORKERS);
-        // Never more than asked, never none.
-        assert_eq!(effective_compile_slots(1, Some(0)), 1);
-        assert_eq!(effective_compile_slots(0, None), 1);
-        assert_eq!(effective_compile_slots(0, Some(0)), 1);
-    }
 
     #[test]
     fn worker_counts_scale_with_cpu_and_ram() {

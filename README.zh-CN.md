@@ -1,4 +1,4 @@
-# vodka-rdna
+# vodka-rdna · RX 6600 experimental
 
 [![Discord](https://img.shields.io/badge/Discord-加入-5865F2?logo=discord&logoColor=white)](https://discord.gg/UbvZsSkxz)
 [![QQ 群](https://img.shields.io/badge/QQ%20群-1137057759-12B7F5?logo=tencentqq&logoColor=white)](#社区)
@@ -15,12 +15,12 @@
 
 - 没有在其他显卡上测试。RX 6000 和 RX 9000 系列可能还需要更多修复。
 - 第一次启动时，世界刚出现、管线还在编译的那一刻，出现过一次显卡驱动重置（`0x887A0006`）。之后的启动都正常。如果你遇到，重新启动即可。
-- 发布包含 VODKA 的启动器（`vodka-launcher.exe`，只从本分支的发布页更新），也可以用 `play.ps1` 从命令行启动：见[快速开始](#快速开始)。
+- 发布包含 VODKA 的启动器（`vodka-launcher.exe`，此测试版本已关闭自动更新），也可以用 `play.ps1` 从命令行启动：见[快速开始](#快速开始)。
 - 基于 VODKA v0.5.5。
 
 ## 快速开始
 
-1. **下载**：在[发布页](https://github.com/VGLALALA/vodka-rdna/releases)下载最新的 `vodka-rdna-win64.zip`，解压到一个单独的文件夹，不要放进游戏文件夹。想校验下载，可以把 `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` 的结果和同一发布里的 `SHA256SUMS.txt` 对比。
+1. **下载**：在[发布页](https://github.com/fabianmanuel7/vodka-rdna2/releases)下载最新的 `vodka-rx6600-win64.zip`，解压到一个单独的文件夹，不要放进游戏文件夹。想校验下载，可以把 `Get-FileHash -Algorithm SHA256 .\vodka-rx6600-win64.zip` 的结果和同一发布里的 `SHA256SUMS.txt` 对比。
 2. **更新 AMD 显卡驱动**（Adrenalin），如果驱动比较旧。
 3. **运行 `vodka-launcher.exe`**，选择游戏文件夹，让它下载运行时，然后点击 **Play**。请用 FSR，不要选 DLSS。或者用命令行：**在解压出的文件夹里打开 PowerShell**（按住 Shift 右键点击文件夹，选"在此处打开 PowerShell 窗口"），运行下面的命令，把路径换成你自己的游戏文件夹：
 
@@ -42,9 +42,9 @@
 | `-Resolution 2560x1440` | 输出分辨率。默认用游戏自己的（Series X 为 4K）。 |
 | `-FrameRate 60` | 帧率上限。默认 60。 |
 
-超分辨率、帧生成等设置在游戏内 **F10** 菜单和 `settings.ini` 里。AMD 显卡请用 FSR；DLSS 相关选项需要 NVIDIA 显卡。启动器和 `play.ps1` 共用同一个位置：存档和设置在 `%APPDATA%\app.vglalala.vodka-rdna\data`（如果游戏 exe 旁边有 `data` 文件夹，则用那个），缓存在 `%APPDATA%\app.vglalala.vodka-rdna\cache`。
+超分辨率、帧生成等设置在游戏内 **F10** 菜单和 `settings.ini` 里。AMD 显卡请用 FSR；DLSS 相关选项需要 NVIDIA 显卡。启动器和 `play.ps1` 共用同一个位置：存档和设置在 `%APPDATA%\app.fabianmanuel7.vodka-rx6600\data`，缓存在 `%APPDATA%\app.fabianmanuel7.vodka-rx6600\cache`。
 
-**遇到问题**：请到 [Issues](https://github.com/VGLALALA/vodka-rdna/issues) 反馈，附上显卡型号、驱动版本和该 `data` 文件夹里游戏目录下的 `crashes.log`。
+**遇到问题**：请到 [Issues](https://github.com/fabianmanuel7/vodka-rdna2/issues) 反馈，附上显卡型号、驱动版本和该 `data` 文件夹里游戏目录下的 `crashes.log`。
 
 ## 社区
 

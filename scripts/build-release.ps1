@@ -112,7 +112,7 @@ if ($dirty -and -not $AllowDirty) {
     throw "The checkout has uncommitted changes:`n$($dirty -join "`n")`nCommit them or pass -AllowDirty."
 }
 
-# One version everywhere: the launcher reads its own to offer updates.
+# One version everywhere: the launcher shows the packaged version.
 $version = ([regex]::Match((Get-Content -Raw (Join-Path $launcherDir 'src-tauri\Cargo.toml')),
     '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
 $versions = [ordered]@{
@@ -196,7 +196,7 @@ Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $bui
 $shaderFiles = @()
 
 
-$package = 'vodka-rdna-win64'
+$package = 'vodka-rx6600-win64'
 $zipName = "$package.zip"
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package

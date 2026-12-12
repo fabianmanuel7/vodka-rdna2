@@ -32,6 +32,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod memory_budget;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;

@@ -1,0 +1,104 @@
+name: RX 6600 Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [rx6600]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rx6600-win64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    runs-on: windows-2022
+    timeout-minutes: 110
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Check MSVC, Windows SDK, DXC and Rust
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Missing Visual C++ x64 tools' }
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          $sdk = Get-ChildItem "$kits\bin" -Directory |
+            Where-Object { $_.Name -match '^10\.0\.\d+\.\d+$' -and
+              (Test-Path "$($_.FullName)\x64\dxc.exe") -and
+              (Test-Path "$kits\Include\$($_.Name)\um\d3d12.h") -and
+              (Test-Path "$kits\Lib\$($_.Name)\um\x64\d3d12.lib") } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$sdk) { throw 'Windows SDK with x64 DXC not found' }
+          $dxc = Join-Path $sdk.FullName 'x64\dxc.exe'
+          & $dxc -help | Out-Null
+          if ($LASTEXITCODE) { throw 'Cannot run DXC' }
+          "DXC=$dxc" >> $env:GITHUB_ENV
+          rustup toolchain install
+          if ($LASTEXITCODE) { throw 'Toolchain installation failed' }
+          rustc -Vv
+          if ($LASTEXITCODE) { throw 'rustc unavailable' }
+
+      - name: Install pinned pnpm from npm
+        run: |
+          $node = [version](node -p process.versions.node)
+          if ($node -lt [version]'22.12.0') { throw "Need Node 22.12+; got $node" }
+          $tools = Join-Path $env:RUNNER_TEMP 'pnpm-cli'
+          npm install --registry=https://registry.npmjs.org/ --prefix "$tools" --global --ignore-scripts --no-audit --no-fund pnpm@10.20.0
+          if ($LASTEXITCODE) { throw 'pnpm installation failed' }
+          $tools >> $env:GITHUB_PATH
+
+      - name: Build runtime and launcher from this commit
+        run: |
+          if ((pnpm --version).Trim() -ne '10.20.0') { throw 'Wrong pnpm version' }
+          & .\scripts\build-release.ps1
+          if ($LASTEXITCODE) { throw 'Build failed' }
+
+      - name: Check ZIP checksum, x64 executables and matching build IDs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'vodka-rx6600-win64.zip'
+          $sha = (Get-FileHash "dist\$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content dist\SHA256SUMS.txt -Raw).Trim() -cne "$sha  $zip") { throw 'ZIP checksum mismatch' }
+          $prefix = $env:GITHUB_SHA.Substring(0,12)
+          $ids = @()
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist\$zip").Path)
+          try {
+            foreach ($name in 'vodka.exe','vodka-launcher.exe') {
+              $entry = $archive.GetEntry($name)
+              if (!$entry) { throw "Missing $name" }
+              $stream = $entry.Open()
+              $memory = [IO.MemoryStream]::new()
+              try { $stream.CopyTo($memory); $bytes = $memory.ToArray() }
+              finally { $stream.Dispose(); $memory.Dispose() }
+              $pe = [BitConverter]::ToInt32($bytes, 60)
+              if ([BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D -or
+                  [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+                  [BitConverter]::ToUInt16($bytes, $pe+4) -ne 0x8664) { throw "Not an x64 PE: $name" }
+              $matchesInFile = [regex]::Matches([Text.Encoding]::Latin1.GetString($bytes), 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});')
+              $unique = @($matchesInFile | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+              if ($unique.Count -ne 1 -or !$unique[0].StartsWith("$prefix-")) { throw "Wrong build ID in $name" }
+              $ids += $unique[0]
+              Write-Host "$name $($unique[0])"
+            }
+          } finally { $archive.Dispose() }
+          if ($ids[0] -cne $ids[1]) { throw 'Build IDs differ' }
+          Write-Host "$sha  $zip"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vodka-rx6600-win64
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          path: |
+            dist/vodka-rx6600-win64.zip
+            dist/SHA256SUMS.txt

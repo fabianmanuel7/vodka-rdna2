@@ -333,6 +333,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     child.env("LARP_SHADER_REPLACE", dir);
     if kind == Kind::Shaders {
+        child.env("LARP_DATA_DIR", config::data_dir(&paths.data_dir)?);
         return Ok(child);
     }
 
@@ -360,28 +361,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
-    let bindings_file = if !paths.bindings.as_os_str().is_empty() {
-        Some(paths.bindings.clone())
-    } else {
-        let candidate = paths.game_dir.join("bindings.ini");
-        if candidate.is_file() {
-            Some(candidate)
-        } else if crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok() {
-            Some(candidate)
-        } else {
-            let fallback = paths.data_dir.join("bindings.ini");
-            if fallback.is_file()
-                || crate::bindings::save(&fallback, crate::bindings::Bindings::default()).is_ok()
-            {
-                Some(fallback)
-            } else {
-                None
-            }
-        }
-    };
-    if let Some(bindings) = bindings_file {
-        child.env("LARP_MNK_BINDINGS", bindings);
-    }
+    // The core creates missing bindings at the explicit path; never fall back to
+    // the game directory or another launcher's default bindings.
+    let bindings = crate::bindings::resolve_path(&paths.bindings, &paths.data_dir, root);
+    child.env("LARP_MNK_BINDINGS", bindings);
     child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
